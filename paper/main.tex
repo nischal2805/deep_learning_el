@@ -145,7 +145,7 @@ S_t = G(A_t, z),\quad z=\frac{e\,E_{\mathrm{map}}}{\lVert e\,E_{\mathrm{map}}\rV
 \end{equation}
 where $e\in\mathbb{R}^{512}$ is the ArcFace embedding of the source face and $E_{\mathrm{map}}$ is the fixed $512\times512$ projection stored with the model. The FP16 model variant is selected on CUDA-capable GPUs. The swapped crop is warped back with $M_t^{-1}$ and blended into the frame with a cached feathered elliptical alpha restricted to the face region of interest. Optional modules include a mouth mask that keeps the target's real mouth region, and Poisson seamless cloning \cite{perez2003poisson}.
 
-On CUDA, the generator session is wrapped with I/O binding and CUDA-graph replay, which removes per-call launch overhead because the input shape ($1\times3\times128\times128$ crop plus the $1\times512$ latent) is static. The graph path is bypassed on the background swap thread, because replaying a captured graph from a thread other than the one that captured it raised a CUDA runtime error in our environment; the asynchronous path therefore uses ordinary session runs. The alpha mask used for paste-back is cached per crop size, and blending is limited to the face region of interest rather than the full frame, so its cost scales with the face size and not with the capture resolution.
+On CUDA, the generator session is wrapped with I/O binding and CUDA-graph replay, which removes per-call launch overhead because the input shape ($1\times3\times128\times128$ crop plus the $1\times512$ latent) is static. The graph path is bypassed on the background swap thread, because CUDA-graph replay on that thread failed with a CUDA runtime error (operation not permitted while the stream is capturing); the asynchronous path therefore uses ordinary session runs. The alpha mask used for paste-back is cached per crop size, and blending is limited to the face region of interest rather than the full frame, so its cost scales with the face size and not with the capture resolution.
 
 \subsection{Asynchronous Live Loop}
 Fig.~\ref{fig:live} shows the live mode. A capture thread reads MJPEG frames into a two-slot queue that drops the oldest frame when full, so the display never lags behind the camera. A processing worker mirrors the frame, runs (skipped) detection, and requests a swap. In asynchronous mode the generator runs on a background thread; the live thread pastes the \emph{latest available} swapped crop using the \emph{current} frame's affine transform. This is a zero-order hold in aligned-face space and keeps the display rate independent of generator latency. The restoration stage, when enabled, is also cached: GFPGAN runs every second frame, and GPEN runs every frame.
@@ -307,7 +307,7 @@ Video outputs carry an ffmpeg \texttt{comment} tag stating that the content is s
 \subsection{Invisible Spread-Spectrum Watermark}
 To provide a signal that survives cropping out the visible label, we embed a keyed, imperceptible pattern in every output.
 
-\paragraph{Embedding.} A key-seeded generator produces a $16\times16$ array of $\pm1$ cells, which is expanded to a $128\times128$ pixel tile (each cell covers $4\times4$ pixels). The tile $P$ is repeated across the frame and added to all colour channels with a small amplitude $a=2$ using saturating 8-bit arithmetic:
+\paragraph{Embedding.} A key-seeded generator produces a $32\times32$ array of $\pm1$ cells, which is expanded to a $128\times128$ pixel tile (each cell covers $4\times4$ pixels). The tile $P$ is repeated across the frame and added to all colour channels with a small amplitude $a=2$ using saturating 8-bit arithmetic:
 \begin{equation}
 I'(x,y)=\mathrm{clip}\big(I(x,y)+a\,P(x \bmod 128,\;y \bmod 128)\big).\label{eq:embed}
 \end{equation}
@@ -339,7 +339,7 @@ and the mark is declared present if $z>6$. The location of the peak gives the cr
 \label{fig:wm}
 \end{figure}
 
-\paragraph{Measured behaviour.} On natural-like synthetic content, the mark yields 42.1 dB PSNR, $z\approx36$ for clean marked images, and $z\le3.8$ for unmarked ones. Table~\ref{tab:attack} summarises the attacks we tested.
+\paragraph{Measured behaviour.} The mark yields 42.1 dB PSNR, which equals the analytical value $10\log_{10}(255^2/a^2)$ for $a=2$ (saturation aside) and is therefore independent of image content; on natural-like synthetic content $z\approx36$ for clean marked images, and $z\le3.8$ for unmarked ones. Table~\ref{tab:attack} summarises the attacks we tested.
 
 \begin{table}[t]
 \caption{Invisible Watermark Robustness}\label{tab:attack}
