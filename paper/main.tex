@@ -100,7 +100,7 @@ This paper makes the following contributions.
 \end{enumerate}
 We deliberately do not report speed or fidelity numbers that have not been measured. Sections that would contain them are marked as pending.
 
-The rest of the paper is organised as follows. Section~\ref{sec:related} reviews related work. Section~\ref{sec:threat} states the threat model. Section~\ref{sec:system} describes the system, and Section~\ref{sec:safety} the safeguards. Section~\ref{sec:keyswap} proposes KeySwap. Section~\ref{sec:eval} gives the evaluation protocol and results placeholders, Section~\ref{sec:ethics} discusses ethics and limitations, and Section~\ref{sec:conclusion} concludes.
+The rest of the paper is organised as follows. Section~\ref{sec:related} reviews related work. Section~\ref{sec:threat} states the threat model. Section~\ref{sec:system} describes the system, and Section~\ref{sec:safety} the safeguards. Section~\ref{sec:keyswap} proposes KeySwap. Section~\ref{sec:eval} gives the evaluation protocol and results placeholders, Section~\ref{sec:discussion} discusses design trade-offs, Section~\ref{sec:ethics} covers ethics and limitations, and Section~\ref{sec:conclusion} concludes.
 
 %=====================================================================
 \section{Related Work}\label{sec:related}
@@ -126,25 +126,24 @@ Fig.~\ref{fig:arch} shows the end-to-end pipeline. A source photograph is proces
 
 \begin{figure*}[t]
 \centering
-\begin{tikzpicture}[node distance=0.45cm and 0.55cm]
-\node[io] (src) {Source photo};
-\node[blk,right=of src] (d1) {SCRFD detection};
-\node[blk,right=of d1] (emb) {ArcFace embedding $z$};
-\node[io,below=0.9cm of src] (tgt) {Target: image, video, webcam};
+\begin{tikzpicture}[node distance=0.5cm and 0.8cm]
+\node[io] (tgt) {Target: image, video, webcam};
 \node[blk,right=of tgt] (d2) {SCRFD detection (every $N$ frames)};
 \node[blk,right=of d2] (al) {Align crop $128{\times}128$};
-\node[blk,right=1.2cm of al] (gen) {inswapper\_128 generator};
+\node[blk,right=of al] (gen) {inswapper\_128 generator};
 \node[blk,right=of gen] (pb) {Mask and paste-back (+ mouth mask)};
-\node[blk,right=of pb] (enh) {Optional enhancer GFPGAN / GPEN};
-\node[safe,right=of enh] (saf) {Safety layer (Fig.~\ref{fig:safety})};
-\node[io,right=of saf] (out) {Output: file, preview, live};
+\node[io,above=0.9cm of tgt] (src) {Source photo};
+\node[blk,right=of src] (d1) {SCRFD detection};
+\node[blk,right=of d1] (emb) {ArcFace embedding $z$ (once)};
+\node[blk,below=0.9cm of pb] (enh) {Optional enhancer GFPGAN / GPEN};
+\node[safe,left=of enh] (saf) {Safety layer (Fig.~\ref{fig:safety})};
+\node[io,left=of saf] (out) {Output: file, preview, live};
 \draw[arr] (src)--(d1); \draw[arr] (d1)--(emb);
-\draw[arr] (tgt)--(d2); \draw[arr] (d2)--(al); \draw[arr] (al)--(gen);
-\draw[arr] (emb.south) |- ($(gen.north)+(0,0.35)$) -- (gen.north);
-\draw[arr] (gen)--(pb); \draw[arr] (pb)--(enh); \draw[arr] (enh)--(saf); \draw[arr] (saf)--(out);
-\draw[arr] (d2.north) -- ++(0,0.3) -| node[lab,pos=0.2,above]{cached face between detections} (pb.north);
+\draw[arr] (tgt)--(d2); \draw[arr] (d2)--(al); \draw[arr] (al)--(gen); \draw[arr] (gen)--(pb);
+\draw[arr] (emb.east) -| (gen.north);
+\draw[arr] (pb)--(enh); \draw[arr] (enh)--(saf); \draw[arr] (saf)--(out);
 \end{tikzpicture}
-\caption{End-to-end processing pipeline. Green blocks denote the safeguards added in this work; the source identity is embedded once per session and reused for all frames.}
+\caption{End-to-end processing pipeline. Green blocks denote the safeguards added in this work; the source identity is embedded once per session and reused for all frames, and the detected face is cached between detections.}
 \label{fig:arch}
 \end{figure*}
 
@@ -157,6 +156,8 @@ Let $A_t$ be the aligned $128\times128$ crop of frame $t$ and $M_t$ the similari
 S_t = G(A_t, z),\quad z=\frac{e\,E_{\mathrm{map}}}{\lVert e\,E_{\mathrm{map}}\rVert_2},\label{eq:gen}
 \end{equation}
 where $e\in\mathbb{R}^{512}$ is the ArcFace embedding of the source face and $E_{\mathrm{map}}$ is the fixed $512\times512$ projection stored with the model. The FP16 model variant is selected on CUDA-capable GPUs. The swapped crop is warped back with $M_t^{-1}$ and blended into the frame with a cached feathered elliptical alpha restricted to the face region of interest. Optional modules include a mouth mask that keeps the target's real mouth region, and Poisson seamless cloning \cite{perez2003poisson}.
+
+On CUDA, the generator session is wrapped with I/O binding and CUDA-graph replay, which removes per-call launch overhead because the input shape ($1\times3\times128\times128$ crop plus the $1\times512$ latent) is static. The graph path is bypassed on the background swap thread, because replaying a captured graph from a thread other than the one that captured it raised a CUDA runtime error in our environment; the asynchronous path therefore uses ordinary session runs. The alpha mask used for paste-back is cached per crop size, and blending is limited to the face region of interest rather than the full frame, so its cost scales with the face size and not with the capture resolution.
 
 \subsection{Asynchronous Live Loop}
 Fig.~\ref{fig:live} shows the live mode. A capture thread reads MJPEG frames into a two-slot queue that drops the oldest frame when full, so the display never lags behind the camera. A processing worker mirrors the frame, runs (skipped) detection, and requests a swap. In asynchronous mode the generator runs on a background thread; the live thread pastes the \emph{latest available} swapped crop using the \emph{current} frame's affine transform. This is a zero-order hold in aligned-face space and keeps the display rate independent of generator latency. The restoration stage, when enabled, is also cached: GFPGAN runs every second frame, and GPEN runs every frame.
@@ -218,6 +219,60 @@ Tests & pytest (safety, metrics, async swap, UI)\\
 \bottomrule
 \end{tabular}
 \end{table}
+
+\subsection{Run Modes and Offline Video Processing}
+The application exposes three run modes: single image, video file, and live webcam. In command-line mode (triggered by supplying a source image) no window is created; otherwise the PySide6 interface guides the user through four steps (choose source face, choose target, set options, run). Fig.~\ref{fig:video} shows the offline video path. Frames are extracted to disk, each frame is processed by the configured chain of frame processors (swapper, optional enhancer), the safety layer is applied to each frame file, and the frames are encoded with ffmpeg together with the provenance metadata; the original audio track is then restored. The default encoder is libx264 with a constant rate factor of 18 (range 0--51), and the original frame rate can be preserved. A memory limit and the number of execution threads can be set from the command line.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=0.4cm and 0.5cm]
+\node[io] (vid) {Target video};
+\node[dec,below=of vid] (nsfw) {NSFW check passed?};
+\node[stop,right=0.7cm of nsfw] (ref) {Refuse};
+\node[blk,below=0.55cm of nsfw] (ext) {Extract frames (ffmpeg)};
+\node[blk,below=of ext] (proc) {Process frames: swap, optional enhancer};
+\node[safe,below=of proc] (wm) {Invisible + visible watermark per frame};
+\node[blk,below=of wm] (enc) {Encode with metadata comment};
+\node[blk,below=of enc] (aud) {Restore audio track};
+\node[safe,below=of aud] (log) {Append provenance log entry};
+\draw[arr] (vid)--(nsfw); \draw[arr] (nsfw)--node[lab,above]{no}(ref);
+\draw[arr] (nsfw)--node[lab,left]{yes}(ext);
+\draw[arr] (ext)--(proc); \draw[arr] (proc)--(wm); \draw[arr] (wm)--(enc);
+\draw[arr] (enc)--(aud); \draw[arr] (aud)--(log);
+\end{tikzpicture}
+\caption{Offline video processing with the disk-based frame pipeline used whenever watermarking is enabled.}
+\label{fig:video}
+\end{figure}
+
+\subsection{Configuration Interface}
+All behaviour is controlled by command-line flags that mirror the interface switches. Table~\ref{tab:flags} lists the options most relevant to this paper. The safety-related defaults are deliberately conservative: both watermarks are \emph{on} unless explicitly disabled, while the NSFW filter is \emph{off} by default because it needs a heavy optional dependency.
+
+\begin{table}[t]
+\caption{Selected Command-Line Options}\label{tab:flags}
+\centering
+\footnotesize
+\begin{tabular}{@{}p{4.3cm}p{3.3cm}@{}}
+\toprule
+\textbf{Option} & \textbf{Effect}\\
+\midrule
+\texttt{-s}, \texttt{-t}, \texttt{-o} & Source image, target, output\\
+\texttt{--frame-processor} & Swapper, GFPGAN, GPEN\\
+\texttt{--execution-provider} & CPU, CUDA, DML, CoreML\\
+\texttt{--det-size} & Detector input: 160, 320, or 640\\
+\texttt{--many-faces} & Swap all faces\\
+\texttt{--map-faces} & Map specific face pairs\\
+\texttt{--mouth-mask} & Keep the target's real mouth\\
+\texttt{--video-encoder} & Encoder (default libx264)\\
+\texttt{--video-quality} & CRF 0--51 (default 18)\\
+\texttt{--nsfw-filter} & Enable fail-closed NSFW filter\\
+\texttt{--no-watermark} & Disable label, metadata\\
+\texttt{--no-invisible-watermark} & Disable invisible mark\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Testing}
+The repository contains an automated pytest suite of ten test modules. It covers the visible and invisible watermark (embedding, detection, and unmarked-content behaviour), the safety metadata and provenance log, the metrics window and similarity sampler, the asynchronous swapper, the FPS badge and live-preview logic of the interface, TLS verification in the model downloader, the face-analyser single-face selection, and face-mapping fallbacks. A continuous-integration workflow runs a lint check and a bytecode compile of the sources. Tests that exercise models and cameras are limited to logic that can run without hardware; end-to-end timing is covered by the benchmark script instead.
 
 %=====================================================================
 \section{Safety and Misuse Mitigation}\label{sec:safety}
@@ -318,6 +373,24 @@ Blur, denoise, re-synthesis, frame averaging & not resistant\\
 \subsection{Residual Risks}
 All safeguards are circumventable by a user who edits the code. The visible label can be cropped or inpainted; metadata is lost on re-encoding or platform upload; the provenance log is local and unsigned; the watermark key is in the source, so anyone can detect or strip the mark, and strong low-pass filtering or downscaling removes it. Further measures that we consider feasible but have not built are signed C2PA content credentials \cite{c2pa}, learned robust watermarks \cite{tancik2020stegastamp}, liveness-checked consent verification of the source face, and a deepfake-detector self-check on outputs. The last is limited by the poor generalisation of detectors to unseen generators \cite{rossler2019faceforensics,dolhansky2020dfdc}.
 
+\subsection{Threat--Mitigation Matrix}
+Table~\ref{tab:matrix} relates each harm class from Section~\ref{sec:threat} to the safeguards that address it and to the main way each can be defeated. No single layer is sufficient, which motivates the layered design.
+
+\begin{table}[t]
+\caption{Harm Classes, Safeguards, and Bypasses}\label{tab:matrix}
+\centering
+\footnotesize
+\begin{tabular}{@{}p{1.6cm}p{3.1cm}p{2.7cm}@{}}
+\toprule
+\textbf{Harm} & \textbf{Safeguards} & \textbf{Main bypass}\\
+\midrule
+Non-consensual imagery & Consent gate; NSFW filter (fail closed) & Filter off by default; code edit\\
+Impersonation / fraud & Visible label on live and file output; consent notice & Crop label; screen-capture of a clean feed\\
+Misinformation & Invisible mark; metadata; provenance log & Re-encode, rescale, blur; log editing\\
+\bottomrule
+\end{tabular}
+\end{table}
+
 %=====================================================================
 \section{Proposed Acceleration: KeySwap}\label{sec:keyswap}
 \emph{This section describes a proposal; no implementation or measurement exists yet.} In the default swap-only configuration the generator and amortised detection dominate the frame time, but once a restoration or blending feature is enabled, the cost grows sharply. KeySwap reduces generator calls by running the generator only on keyframes and propagating its output with motion estimated in the aligned face space (Fig.~\ref{fig:keyswap}).
@@ -352,6 +425,26 @@ A second, complementary direction is to specialise the generator for a fixed ses
 \end{tikzpicture}
 \caption{Proposed KeySwap scheduler: the generator runs only on error-selected keyframes.}
 \label{fig:keyswap}
+\end{figure}
+
+Fig.~\ref{fig:alg} gives the per-frame procedure. The scheduler state is the last keyframe's aligned crop $A_k$, generator output $S_k$, and age $t-k$.
+
+\begin{figure}[t]
+\centering
+\fbox{\begin{minipage}{0.93\columnwidth}\footnotesize
+\textbf{Algorithm 1: KeySwap per-frame procedure}\\[2pt]
+\textbf{Input:} frame $I_t$, state $(A_k,S_k,k)$, thresholds $\tau,\rho,K_{\max}$\\
+1.\ Detect or reuse the face; compute $M_t$ and $A_t$.\\
+2.\ If no state exists or the identity changed: go to step~6.\\
+3.\ Estimate $F_{t\leftarrow k}$ between $A_t$ and $A_k$.\\
+4.\ Compute $r_t$ (Eq.~\ref{eq:res}) and the occluded fraction $o_t$.\\
+5.\ If $r_t\le\tau$ and $o_t\le\rho$ and $t-k<K_{\max}$: set $\hat S_t=\mathrm{warp}(S_k,F_{t\leftarrow k})$; go to step~8.\\
+6.\ Keyframe: $S_t=G(A_t,z)$; optionally $S_t\leftarrow E(S_t)$.\\
+7.\ Store $(A_k,S_k,k)\leftarrow(A_t,S_t,t)$; set $\hat S_t=S_t$.\\
+8.\ Paste $\hat S_t$ with $M_t$; apply the safety layer; return the frame.
+\end{minipage}}
+\caption{KeySwap scheduling procedure (proposed).}
+\label{fig:alg}
 \end{figure}
 
 %=====================================================================
@@ -416,7 +509,45 @@ Swap + KeySwap (proposed) & -- & -- & --\\
 \end{figure}
 
 \subsection{Ablations Planned}
-We will vary the detector size (160, 320, 640), the detection interval, the enhancer (none, GPEN-256, GFPGAN), the mouth mask and blending options, the synchronous versus asynchronous swap, and the KeySwap threshold $\tau$ and maximum interval $K_{\max}$.
+Table~\ref{tab:abl} lists the factors we will vary, one at a time, against the swap-only baseline. Each row is run on the same prerecorded clip so that the comparison is not confounded by camera noise.
+
+\begin{table}[t]
+\caption{Planned Ablations}\label{tab:abl}
+\centering
+\footnotesize
+\begin{tabular}{@{}p{2.5cm}p{2.7cm}p{2.0cm}@{}}
+\toprule
+\textbf{Factor} & \textbf{Levels} & \textbf{Measures}\\
+\midrule
+Detector size & 160, 320, 640 & FPS, miss rate\\
+Detection interval & 1, 2, 5 frames & Latency, drift\\
+Enhancer & none, GPEN-256, GFPGAN & FPS, ID cosine\\
+Blending & feather, Poisson & Latency, LPIPS\\
+Mouth mask & off, on & Latency, LPIPS\\
+Swap mode & sync, async & p95, staleness\\
+KeySwap $\tau$, $K_{\max}$ & sweep & FPS, ID, tLP\\
+Watermarks & off, on & Latency, PSNR\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For the watermark we will additionally measure the false-positive rate on a corpus of unmarked natural images and video, and the detection rate after additional transformations (rescaling, rotation, platform re-upload) to replace the ``not tested'' entries of Table~\ref{tab:attack}.
+
+%=====================================================================
+\section{Discussion}\label{sec:discussion}
+\paragraph{Why layered, local safeguards.} A tool that runs on the user's own machine cannot enforce policy against its operator. The practical goal is therefore to raise the effort needed for casual misuse and to leave signals that survive ordinary sharing. The visible label addresses human viewers, the invisible mark addresses automated triage after the label has been cropped, and the metadata and local log address cooperative workflows such as an organisation auditing its own use. Each layer fails differently: the label is removed by cropping, the mark by rescaling, and metadata by re-encoding, so an adversary must defeat all three to produce an unmarked file.
+
+\paragraph{Fail closed versus usability.} Refusing a target when the classifier cannot run is a deliberate trade-off. It prevents silent degradation of a safeguard, at the cost of blocking legitimate runs when an optional dependency is missing. We judge that an explicit, visible failure is preferable to a filter that appears active but is not.
+
+\paragraph{Implications for detection research.} The system provides a controlled source of swapped video with known configuration, which is useful for evaluating detectors and for studying how enhancement, blending, and compression change detectability. The embedded mark and provenance log allow ground-truth labelling of generated data. Any dataset built from the tool should be released only with consent from the individuals whose faces are used.
+
+\paragraph{Deployment recommendations.} For platforms, we suggest treating the invisible mark as a cheap first-pass signal rather than proof, and combining it with signed content credentials where available. For users, we recommend leaving all safeguards enabled, using only consented faces, and disclosing synthetic content explicitly. For developers extending the system, any new output path must call the same safety layer so that a new route cannot bypass the safeguards; the shared helper for file-based frames exists for this purpose.
+
+\paragraph{Threats to validity.} The robustness figures in Table~\ref{tab:attack} come from a small set of attacks on synthetic content and a single key, and are not a substitute for evaluation on real swapped footage at scale. The performance numbers are still to be measured, and the latency behaviour of the asynchronous path depends on hardware, driver, and camera.
+
+%=====================================================================
+\section{Reproducibility and Availability}\label{sec:repro}
+The complete source, tests, and documentation are available in the project repository, and the threat model and safeguard audit are documented alongside the code. Dependencies are pinned in a requirements file, and models are fetched with size verification. To reproduce the planned measurements, a reader needs the target hardware, the FP16 swapper model, and, for the standalone benchmark, the FP32 model. Each reported result should state the GPU, driver, CUDA, and ONNX Runtime versions, the capture resolution, the active frame processors, and the safety settings, since the watermark and disk-based pipeline change per-frame cost. The watermark detector can be run on any file with a single command, which allows third parties to verify marked outputs without access to the generator.
 
 %=====================================================================
 \section{Ethics and Limitations}\label{sec:ethics}
