@@ -1,20 +1,12 @@
-# Real-Time One-Shot Face Swapping: A Responsible, Instrumented Deep-Live-Cam
+# Real-Time Face Swapping with Built-In Misuse Safeguards
 
 > Academic Deep Learning project. For research and education only. Read [Ethics & responsible use](#2-ethics--responsible-use) before running anything.
 
 ## Abstract
 
-Real-time face swapping is now possible on a consumer laptop from a single source photograph. This project studies and extends an open-source implementation of such a system. We keep the underlying pipeline (SCRFD face detection, ArcFace identity embedding, the one-shot `inswapper_128` generator, mask-based paste-back and optional GFPGAN/GPEN face restoration) and add three things: (1) a redesigned PySide6 interface with a guided four-step flow and a real, smoothed FPS and per-frame latency readout; (2) a set of misuse-mitigation features (visible AI-generated watermark, container metadata, a local provenance log, a consent dialog and a fail-closed NSFW filter); and (3) a documented research proposal for training-free acceleration (keyframe propagation and identity-frozen quantized engines). Performance numbers are intentionally not reported here: they are listed as "to be measured" in [Section 7](#7-evaluation-methodology).
+Real-time face swapping is now possible on a consumer laptop from a single source photograph, which also makes impersonation and non-consensual imagery cheap. This project is a real-time one-shot face-swapping system with safeguards built into every output path. It uses SCRFD face detection, ArcFace identity embedding, the one-shot `inswapper_128` generator, mask-based paste-back and optional GFPGAN/GPEN face restoration, and adds: (1) a redesigned PySide6 interface with a guided four-step flow and a real, smoothed FPS and per-frame latency readout; (2) a layered safety design (visible AI-generated watermark, keyed invisible watermark with a blind detector, container metadata, a local provenance log, a consent dialog and a fail-closed NSFW filter); and (3) a documented research proposal for training-free acceleration (keyframe propagation and identity-frozen quantized engines). Performance numbers are intentionally not reported here: they are listed as "to be measured" in [Section 7](#7-evaluation-methodology).
 
-## Built on Deep-Live-Cam
-
-This repository is a derivative work of **[Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam)** by hacksider and its contributors, released under the **GNU AGPL-3.0**. The face-swap pipeline, model loading, CLI and most processing code are theirs. All credit for the original system goes to those authors. Our changes are listed above and in the commit history. Because of the AGPL-3.0, this derivative is also AGPL-3.0; see [LICENSE](LICENSE).
-
-Other components we depend on:
-
-- **[insightface](https://github.com/deepinsight/insightface)**: SCRFD detection, ArcFace recognition, the `buffalo_l` model pack and the `inswapper_128` swapper. These models are licensed for **non-commercial research use only**; commercial use requires a separate licence from the insightface authors.
-- **[GFPGAN](https://github.com/TencentARC/GFPGAN)** (Tencent ARC) and **GPEN** (face restoration) for the optional enhancement stage. ONNX conversions are hosted by the Deep-Live-Cam author on Hugging Face.
-- ONNX Runtime, OpenCV, PySide6, and opennsfw2 (optional NSFW filter).
+Credits and licence are listed at the bottom: see [Credits](#credits).
 
 ---
 
@@ -295,9 +287,10 @@ The full proposal is in **[docs/research/optimization_proposal.md](docs/research
 
 GNU Affero General Public License v3.0, inherited from Deep-Live-Cam. See [LICENSE](LICENSE). Model weights carry their own terms: the insightface models (`buffalo_l`, `inswapper_128`) are for non-commercial research use only.
 
-## Acknowledgements
+## Credits
 
-- [hacksider and the Deep-Live-Cam contributors](https://github.com/hacksider/Deep-Live-Cam) for the original system.
-- The [insightface](https://github.com/deepinsight/insightface) team for SCRFD, ArcFace and inswapper.
-- Tencent ARC ([GFPGAN](https://github.com/TencentARC/GFPGAN)) and the GPEN authors for face restoration.
-- The ONNX Runtime, OpenCV and Qt for Python projects.
+This repository is a derivative work of [Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam) by hacksider and its contributors (AGPL-3.0). The core face-swap pipeline and models come from there and from the projects below; the interface, live metrics, safety layer, tests and research proposal are ours.
+
+- [insightface](https://github.com/deepinsight/insightface): SCRFD, ArcFace, `buffalo_l` and `inswapper_128` (non-commercial research use only).
+- [GFPGAN](https://github.com/TencentARC/GFPGAN) (Tencent ARC) and GPEN for face restoration.
+- ONNX Runtime, OpenCV, Qt for Python and opennsfw2.
