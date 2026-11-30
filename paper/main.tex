@@ -1,0 +1,469 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+% Template version as of 6/27/2024
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tikz}
+\usetikzlibrary{shapes.geometric,arrows.meta,positioning,fit,calc}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+% ---------- Flowchart styles ----------
+\tikzset{
+  blk/.style={rectangle,draw,rounded corners=1.5pt,minimum height=0.55cm,
+              text width=1.9cm,align=center,font=\scriptsize,inner sep=2pt,fill=blue!6},
+  safe/.style={blk,fill=green!10},
+  dec/.style={diamond,draw,aspect=2.2,align=center,font=\scriptsize,inner sep=0pt,
+              text width=1.35cm,fill=yellow!15},
+  stop/.style={blk,fill=red!10},
+  io/.style={trapezium,trapezium left angle=70,trapezium right angle=110,draw,
+             align=center,font=\scriptsize,minimum height=0.55cm,text width=1.7cm,
+             inner sep=1pt,fill=gray!10},
+  arr/.style={-{Stealth[length=4pt]},thick},
+  lab/.style={font=\tiny,inner sep=1pt}
+}
+
+% ---------- Blank placeholder for result images (to be filled in later) ----------
+\newcommand{\imgplaceholder}[2]{%
+  \fbox{\parbox[c][#2][c]{#1}{\centering\footnotesize\color{gray}[Image placeholder]}}}
+
+\begin{document}
+
+\title{Real-Time One-Shot Face Swapping with Built-In Misuse Safeguards: An Instrumented, Provenance-Aware Study of Deep-Live-Cam}
+
+\author{\IEEEauthorblockN{1\textsuperscript{st} Given Name Surname}
+\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
+\textit{name of organization (of Aff.)}\\
+City, Country \\
+email address or ORCID}
+\and
+\IEEEauthorblockN{2\textsuperscript{nd} Given Name Surname}
+\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
+\textit{name of organization (of Aff.)}\\
+City, Country \\
+email address or ORCID}
+\and
+\IEEEauthorblockN{3\textsuperscript{rd} Given Name Surname}
+\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
+\textit{name of organization (of Aff.)}\\
+City, Country \\
+email address or ORCID}
+\and
+\IEEEauthorblockN{4\textsuperscript{th} Given Name Surname}
+\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
+\textit{name of organization (of Aff.)}\\
+City, Country \\
+email address or ORCID}
+\and
+\IEEEauthorblockN{5\textsuperscript{th} Given Name Surname}
+\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
+\textit{name of organization (of Aff.)}\\
+City, Country \\
+email address or ORCID}
+\and
+\IEEEauthorblockN{6\textsuperscript{th} Given Name Surname}
+\IEEEauthorblockA{\textit{dept. name of organization (of Aff.)} \\
+\textit{name of organization (of Aff.)}\\
+City, Country \\
+email address or ORCID}
+}
+
+\maketitle
+
+\begin{abstract}
+Real-time face swapping from a single source photograph is now feasible on a consumer laptop, which lowers the cost of impersonation, fraud, and non-consensual imagery. This paper studies an open-source one-shot swapping system and extends it in two directions. First, we document and instrument its pipeline, which combines SCRFD face detection, ArcFace identity embedding, the one-shot inswapper generator, mask-based paste-back, and optional GFPGAN or GPEN face restoration. We add a redesigned graphical interface with a thread-safe live metrics panel that reports smoothed frames per second, per-frame latency percentiles, and sampled identity similarity. Second, we add a layered set of misuse mitigations: a first-launch consent gate, a fail-closed NSFW filter, a visible AI-generated label, container metadata, a local hash-based provenance log, and a keyed invisible spread-spectrum watermark with a blind FFT-based detector. The invisible watermark reaches 42.1 dB PSNR and remained detectable after JPEG compression, additive noise, cropping, and H.264 encoding in our tests. We state the threat model and the limits of each safeguard openly. We also propose a training-free acceleration method based on keyframe propagation in aligned-face space. Throughput and identity-fidelity results are left to be measured and are not claimed here.
+\end{abstract}
+
+\begin{IEEEkeywords}
+face swapping, deepfake, real-time inference, ONNX Runtime, responsible AI, invisible watermarking, content provenance
+\end{IEEEkeywords}
+
+%=====================================================================
+\section{Introduction}
+Generative face swapping has moved from offline, per-identity training pipelines to one-shot models that need only one photograph of the source person and run at interactive frame rates. Together with a webcam and a virtual-camera driver, these systems enable live impersonation during video calls. The same technology supports legitimate uses such as entertainment, privacy-preserving video, and the creation of data for deepfake-detection research \cite{rossler2019faceforensics,dolhansky2020dfdc,tolosana2020deepfakes,mirsky2021creation}.
+
+Understanding how cheaply such systems run, where per-frame time is spent, and how their outputs can be made accountable is relevant to both efficiency research and deepfake defence. Existing open-source tools, however, ship with little instrumentation and weak or optional safeguards.
+
+This paper makes the following contributions.
+\begin{enumerate}
+\item A reproducible description of a complete real-time one-shot swapping pipeline built on Deep-Live-Cam \cite{deeplivecam}, including its asynchronous live loop, detection skipping, and optional restoration stage.
+\item A thread-safe live metrics module that reports a smoothed FPS, latency percentiles (p50, p95), and sampled ArcFace cosine similarity between the swapped output and the source identity, with CSV export.
+\item A layered safety design: consent gate, fail-closed NSFW filtering, visible label, metadata, local provenance log, and a keyed invisible watermark with blind detection. Each layer is accompanied by an explicit statement of its limits.
+\item A proposal for training-free keyframe propagation (KeySwap) to reduce generator calls, together with an evaluation protocol.
+\end{enumerate}
+We deliberately do not report speed or fidelity numbers that have not been measured. Sections that would contain them are marked as pending.
+
+The rest of the paper is organised as follows. Section~\ref{sec:related} reviews related work. Section~\ref{sec:threat} states the threat model. Section~\ref{sec:system} describes the system, and Section~\ref{sec:safety} the safeguards. Section~\ref{sec:keyswap} proposes KeySwap. Section~\ref{sec:eval} gives the evaluation protocol and results placeholders, Section~\ref{sec:ethics} discusses ethics and limitations, and Section~\ref{sec:conclusion} concludes.
+
+%=====================================================================
+\section{Related Work}\label{sec:related}
+\paragraph{Face swapping.} Early identity-conditioned approaches such as FaceShifter \cite{li2019faceshifter} and SimSwap \cite{chen2020simswap} inject an identity embedding from a recognition network into a generator, so that one trained model handles arbitrary source faces. BlendFace \cite{shiohara2023blendface} improves identity fidelity with blending-aware features, and MobileFaceSwap \cite{xu2022mobilefaceswap} targets lightweight inference. Video-oriented work such as LivingSwap \cite{livingswap2025} and StreamingSwap \cite{streamingswap2026} relies on trained video models. The system studied here uses the \texttt{inswapper\_128} generator distributed with insightface \cite{insightface}; its exact internal architecture is not documented, and we do not make claims about it.
+
+\paragraph{Detection, recognition, and restoration.} SCRFD \cite{guo2021scrfd} provides efficient face detection, and ArcFace \cite{deng2019arcface} provides the 512-dimensional identity embedding. Optional restoration uses GFPGAN \cite{wang2021gfpgan} or GPEN \cite{yang2021gpen}. Blending can use Poisson image editing \cite{perez2003poisson}.
+
+\paragraph{Temporal acceleration.} Deep Feature Flow \cite{zhu2017dff} and keyframe schedulers for video segmentation \cite{li2018lowlatency} reduce cost by running a heavy network only on keyframes and propagating results with optical flow. We adapt this idea to the output space of a face generator (Section~\ref{sec:keyswap}). Dense flow can be estimated cheaply by Farneb\"ack's method \cite{farneback2003} or dense inverse search \cite{kroeger2016dis}.
+
+\paragraph{Provenance and watermarking.} Spread-spectrum watermarking \cite{cox1997secure} embeds a low-amplitude keyed pattern that is recoverable by correlation. Learned encoders such as StegaStamp \cite{tancik2020stegastamp} survive print-and-scan but require training. The C2PA standard \cite{c2pa} defines signed content credentials, which we list as future work. Synthetic-media detectors are benchmarked on FaceForensics++ \cite{rossler2019faceforensics} and DFDC \cite{dolhansky2020dfdc}.
+
+%=====================================================================
+\section{Threat Model}\label{sec:threat}
+Real-time face swapping lowers the cost of three classes of harm: (i) \emph{non-consensual imagery}, where a person's face is placed in sexual or degrading content; (ii) \emph{impersonation and fraud}, including live swaps during video calls to defeat identity checks; and (iii) \emph{misinformation}, i.e., fabricated footage of public figures presented as authentic.
+
+We assume a user who runs the software locally. Because the code is open source and licensed under AGPL-3.0, a determined adversary who can edit the code can remove any local safeguard. Our measures are therefore \emph{friction and attribution aids}, not enforcement. They are designed to (a) stop casual and accidental misuse, (b) leave a durable machine-readable trace on outputs that are shared unmodified, and (c) give downstream platforms and investigators a cheap signal for triage.
+
+%=====================================================================
+\section{System Description}\label{sec:system}
+
+\subsection{Pipeline Overview}
+Fig.~\ref{fig:arch} shows the end-to-end pipeline. A source photograph is processed once, producing a 512-dimensional identity latent. For every target frame (image, video, or webcam), SCRFD detects the face, a 5-point similarity transform aligns it to a $128\times128$ crop, and the one-shot generator produces a swapped crop conditioned on the identity latent. The result is composited back into the frame through a feathered elliptical alpha mask (with optional Poisson blending and an optional mouth mask), optionally restored by GFPGAN or GPEN, and finally passed through the safety layer before display or encoding.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[node distance=0.45cm and 0.55cm]
+\node[io] (src) {Source photo};
+\node[blk,right=of src] (d1) {SCRFD detection};
+\node[blk,right=of d1] (emb) {ArcFace embedding $z$};
+\node[io,below=0.9cm of src] (tgt) {Target: image, video, webcam};
+\node[blk,right=of tgt] (d2) {SCRFD detection (every $N$ frames)};
+\node[blk,right=of d2] (al) {Align crop $128{\times}128$};
+\node[blk,right=1.2cm of al] (gen) {inswapper\_128 generator};
+\node[blk,right=of gen] (pb) {Mask and paste-back (+ mouth mask)};
+\node[blk,right=of pb] (enh) {Optional enhancer GFPGAN / GPEN};
+\node[safe,right=of enh] (saf) {Safety layer (Fig.~\ref{fig:safety})};
+\node[io,right=of saf] (out) {Output: file, preview, live};
+\draw[arr] (src)--(d1); \draw[arr] (d1)--(emb);
+\draw[arr] (tgt)--(d2); \draw[arr] (d2)--(al); \draw[arr] (al)--(gen);
+\draw[arr] (emb.south) |- ($(gen.north)+(0,0.35)$) -- (gen.north);
+\draw[arr] (gen)--(pb); \draw[arr] (pb)--(enh); \draw[arr] (enh)--(saf); \draw[arr] (saf)--(out);
+\draw[arr] (d2.north) -- ++(0,0.3) -| node[lab,pos=0.2,above]{cached face between detections} (pb.north);
+\end{tikzpicture}
+\caption{End-to-end processing pipeline. Green blocks denote the safeguards added in this work; the source identity is embedded once per session and reused for all frames.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Face Analysis}
+Face analysis uses the insightface \texttt{buffalo\_l} model pack \cite{insightface}: SCRFD detection, ArcFace recognition, and 2d106 landmarks. In live mode a detection-only fast path skips recognition and landmarks; landmarks are computed only when the mouth mask is enabled. The detector input size can be set to 160, 320, or 640 pixels. Because insightface fixes the detection shape at \texttt{prepare()} time, changing the size triggers a re-preparation of the analyser. Detection is skipped between key detections: the interval is $\max(1,\mathrm{round}(0.08\cdot \mathrm{fps}))$ (2 at 30 fps, 5 at 60 fps), and the cached bounding box and five keypoints are held unchanged in between.
+
+\subsection{Generator and Paste-Back}
+Let $A_t$ be the aligned $128\times128$ crop of frame $t$ and $M_t$ the similarity transform that produced it. The generator $G$ produces
+\begin{equation}
+S_t = G(A_t, z),\quad z=\frac{e\,E_{\mathrm{map}}}{\lVert e\,E_{\mathrm{map}}\rVert_2},\label{eq:gen}
+\end{equation}
+where $e\in\mathbb{R}^{512}$ is the ArcFace embedding of the source face and $E_{\mathrm{map}}$ is the fixed $512\times512$ projection stored with the model. The FP16 model variant is selected on CUDA-capable GPUs. The swapped crop is warped back with $M_t^{-1}$ and blended into the frame with a cached feathered elliptical alpha restricted to the face region of interest. Optional modules include a mouth mask that keeps the target's real mouth region, and Poisson seamless cloning \cite{perez2003poisson}.
+
+\subsection{Asynchronous Live Loop}
+Fig.~\ref{fig:live} shows the live mode. A capture thread reads MJPEG frames into a two-slot queue that drops the oldest frame when full, so the display never lags behind the camera. A processing worker mirrors the frame, runs (skipped) detection, and requests a swap. In asynchronous mode the generator runs on a background thread; the live thread pastes the \emph{latest available} swapped crop using the \emph{current} frame's affine transform. This is a zero-order hold in aligned-face space and keeps the display rate independent of generator latency. The restoration stage, when enabled, is also cached: GFPGAN runs every second frame, and GPEN runs every frame.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=0.4cm and 0.5cm]
+\node[io] (cam) {Webcam (MJPEG)};
+\node[blk,below=of cam] (q) {2-slot queue (drop oldest)};
+\node[blk,below=of q] (flip) {Mirror / resize};
+\node[dec,below=of flip] (dd) {Detect this frame?};
+\node[blk,right=1.0cm of dd] (det) {SCRFD fast path};
+\node[blk,below=0.6cm of dd] (cache) {Use cached face (bbox, kps)};
+\node[blk,right=1.0cm of cache] (gen) {Async generator thread};
+\node[blk,below=of cache] (paste) {Paste latest crop with current $M_t$};
+\node[safe,below=of paste] (wm) {Watermark + NSFW check};
+\node[blk,below=of wm] (disp) {Display + metrics};
+\draw[arr] (cam)--(q); \draw[arr] (q)--(flip); \draw[arr] (flip)--(dd);
+\draw[arr] (dd)--node[lab,above]{yes}(det);
+\draw[arr] (det.south) |- (cache.east);
+\draw[arr] (dd)--node[lab,left]{no}(cache);
+\draw[arr,dashed] (cache.east) -- (gen.west);
+\draw[arr,dashed] (gen.south) |- (paste.east);
+\draw[arr] (cache)--(paste); \draw[arr] (paste)--(wm); \draw[arr] (wm)--(disp);
+\end{tikzpicture}
+\caption{Live-mode data flow. Dashed arrows cross to the background generator thread.}
+\label{fig:live}
+\end{figure}
+
+\subsection{Live Metrics}
+The metrics module keeps a bounded window (300 frames) of rows $[t_i, \ell_i, s_i]$, where $t_i$ is a timestamp, $\ell_i$ the per-frame latency in milliseconds, and $s_i$ an optional identity similarity. All accesses are protected by a lock. Throughput over the window is
+\begin{equation}
+\mathrm{FPS}=\frac{n-1}{t_n-t_1},
+\end{equation}
+and latency is summarised by the 50th and 95th percentiles. The on-screen badge uses an exponential moving average $\hat f_t=\alpha f_t+(1-\alpha)\hat f_{t-1}$ with $\alpha=0.2$, and is coloured green at or above 24 FPS, yellow from 15 to 24, and red below 15. Every 15th frame, a sampler embeds the swapped output on a background thread and computes
+\begin{equation}
+s=\frac{\mathbf{e}_{\mathrm{out}}^\top\mathbf{e}_{\mathrm{src}}}{\lVert\mathbf{e}_{\mathrm{out}}\rVert_2\,\lVert\mathbf{e}_{\mathrm{src}}\rVert_2}.\label{eq:cos}
+\end{equation}
+The sampler uses a one-slot queue and drops a sample if the worker is busy, so it can never block the live loop. A GPU utilisation poller runs on its own thread, and the window can be exported as CSV (timestamp, latency, instantaneous FPS, similarity).
+
+\subsection{Model Management and Implementation Details}
+Models are fetched from a hosted repository over TLS using the \texttt{certifi} CA bundle, with resumable downloads, an expected-size check, and discarding of any file whose size does not match. Execution providers (CPU, CUDA, DirectML, CoreML, OpenVINO) are selected at the command line. The implementation is written in Python and uses ONNX Runtime \cite{onnxruntime}, OpenCV \cite{opencv}, and a PySide6 interface. Pinned dependency versions are listed in the repository. Table~\ref{tab:stack} summarises the software stack.
+
+\begin{table}[t]
+\caption{Software Stack}\label{tab:stack}
+\centering
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Component} & \textbf{Implementation}\\
+\midrule
+Detection / identity & insightface \texttt{buffalo\_l} (SCRFD, ArcFace, 2d106)\\
+Generator & \texttt{inswapper\_128} (FP16 on CUDA)\\
+Restoration & GFPGAN-1024, GPEN-BFR-256/512 (ONNX)\\
+Inference & ONNX Runtime (CPU, CUDA, DirectML, CoreML)\\
+Image / video I/O & OpenCV, ffmpeg\\
+GUI & PySide6 (four-step flow, FPS badge)\\
+NSFW filter & opennsfw2 (Keras backend)\\
+Tests & pytest (safety, metrics, async swap, UI)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Safety and Misuse Mitigation}\label{sec:safety}
+Safeguards are applied as a pipeline of independent layers (Fig.~\ref{fig:safety}), so that the failure or removal of one layer does not silently disable the others.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=0.38cm]
+\node[io] (start) {Launch application};
+\node[dec,below=of start] (c1) {Consent accepted?};
+\node[stop,right=0.7cm of c1] (quit) {Exit};
+\node[dec,below=0.55cm of c1] (c2) {NSFW filter enabled?};
+\node[dec,below=0.55cm of c2] (c3) {Classifier runs; $p>0.85$?};
+\node[stop,right=0.7cm of c3] (ref) {Refuse target (fail closed)};
+\node[blk,below=0.55cm of c3] (swap) {Face swap};
+\node[safe,below=of swap] (inv) {Invisible watermark};
+\node[safe,below=of inv] (vis) {Visible ``AI-GENERATED''};
+\node[safe,below=of vis] (meta) {Metadata + provenance log};
+\draw[arr] (start)--(c1);
+\draw[arr] (c1)--node[lab,above]{no}(quit);
+\draw[arr] (c1)--node[lab,left]{yes}(c2);
+\draw[arr] (c2)--node[lab,left]{yes}(c3);
+\draw[arr] (c3)--node[lab,above]{error or yes}(ref);
+\draw[arr] (c3)--node[lab,left]{no}(swap);
+\draw[arr] (c2.east) -- ++(0.35,0) |- node[lab,pos=0.2,right]{off} (swap.east);
+\draw[arr] (swap)--(inv); \draw[arr] (inv)--(vis); \draw[arr] (vis)--(meta);
+\end{tikzpicture}
+\caption{Layered safeguard flow. The NSFW branch refuses the target when the classifier is enabled but cannot run.}
+\label{fig:safety}
+\end{figure}
+
+\subsection{Consent Gate}
+On first launch, a modal dialog states that the user must hold explicit consent for any face used, must label outputs as synthetic, and must not use the tool for deception, harassment, fraud, or non-consensual content. The application proceeds only on explicit acceptance; the acknowledgement is persisted in the saved settings so the dialog is not repeated.
+
+\subsection{Fail-Closed NSFW Filtering}
+An optional filter uses the opennsfw2 classifier \cite{opennsfw}. Images are classified directly, videos are sampled every 100th frame, and single frames (UI preview and live) use the frame-level predictor. A target is refused if the predicted probability exceeds $\tau_{\mathrm{nsfw}}=0.85$. The key design decision is \emph{failing closed}: if the filter is enabled but the classifier cannot be imported or run (missing optional dependency, failed model download), the target is refused with a status message instead of crashing or silently continuing. The filter inspects the target only, is blind to non-sexual harms, and can miss short segments in sampled video; it is off by default because it requires a heavy optional dependency.
+
+\subsection{Visible Watermark}
+A semi-transparent ``AI-GENERATED'' label is drawn at the bottom-right corner. The font scale is $\max(0.25,\min(w,h)/900)$ so the label scales with resolution. Only the label's region of interest is modified: the region is darkened to 25\% brightness and the text is painted white, so the cost is negligible per frame. The label is enabled by default and applied to image outputs, to every video frame before encoding, and to live frames at the UI layer. Because the in-memory video pipe writes frames directly to the encoder, watermarked runs use the slower disk-based frame pipeline.
+
+\subsection{Container Metadata and Provenance Log}
+Video outputs carry an ffmpeg \texttt{comment} tag stating that the content is synthetic media generated by a face-swap tool and is not authentic footage. In addition, every successful image or video run appends one JSON line to a local log containing the UTC timestamp, the SHA-256 digests of the source and target files, the output path, the application name and version, and the watermark settings. The log is local only and is never transmitted; logging errors never abort processing. The log is unsigned and user-editable, so it serves as an audit aid for the operator rather than as evidence against an adversary.
+
+\subsection{Invisible Spread-Spectrum Watermark}
+To provide a signal that survives cropping out the visible label, we embed a keyed, imperceptible pattern in every output.
+
+\paragraph{Embedding.} A key-seeded generator produces a $16\times16$ array of $\pm1$ cells, which is expanded to a $128\times128$ pixel tile (each cell covers $4\times4$ pixels). The tile $P$ is repeated across the frame and added to all colour channels with a small amplitude $a=2$ using saturating 8-bit arithmetic:
+\begin{equation}
+I'(x,y)=\mathrm{clip}\big(I(x,y)+a\,P(x \bmod 128,\;y \bmod 128)\big).\label{eq:embed}
+\end{equation}
+Per-frame-size patterns are cached, so embedding costs 0.08 ms at $640\times480$ and 0.55 ms at 1080p. The mark carries one bit (``produced by this tool''), not a per-user payload.
+
+\paragraph{Blind detection.} Fig.~\ref{fig:wm} shows the detector. The luma channel is high-pass filtered by subtracting a Gaussian-blurred copy, the image is folded onto a single $128\times128$ tile by averaging, and the folded tile is cross-correlated with the key tile by FFT. The detection statistic is the peak $z$-score of the circular correlation map $C$,
+\begin{equation}
+z=\frac{\max C-\mu_C}{\sigma_C},\label{eq:z}
+\end{equation}
+and the mark is declared present if $z>6$. The location of the peak gives the crop offset. For videos, ten frames are sampled uniformly and a majority vote is taken. Because the period is fixed in pixels, folding makes the detector tolerant to cropping with an offset.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=0.35cm and 0.4cm]
+\node[io] (img) {Image or video frame};
+\node[blk,right=of img] (hp) {Luma minus Gaussian blur};
+\node[blk,right=of hp] (fold) {Fold onto $128{\times}128$ tile};
+\node[blk,below=0.6cm of fold] (fft) {FFT cross-correlation with key tile};
+\node[blk,left=of fft] (z) {Peak $z$-score};
+\node[dec,left=of z] (thr) {$z>6$?};
+\node[safe,below=0.55cm of thr] (yes) {Watermark detected};
+\node[blk,right=of yes] (no) {Not detected};
+\draw[arr] (img)--(hp); \draw[arr] (hp)--(fold); \draw[arr] (fold)--(fft);
+\draw[arr] (fft)--(z); \draw[arr] (z)--(thr);
+\draw[arr] (thr)--node[lab,left]{yes}(yes);
+\draw[arr] (thr.south) -- ++(0,-0.25) -| node[lab,pos=0.2,above]{no} (no.north);
+\end{tikzpicture}
+\caption{Blind detector for the invisible watermark. Embedding follows Eq.~\eqref{eq:embed}.}
+\label{fig:wm}
+\end{figure}
+
+\paragraph{Measured behaviour.} On natural-like synthetic content, the mark yields 42.1 dB PSNR, $z\approx36$ for clean marked images, and $z\le3.8$ for unmarked ones. Table~\ref{tab:attack} summarises the attacks we tested.
+
+\begin{table}[t]
+\caption{Invisible Watermark Robustness}\label{tab:attack}
+\centering
+\begin{tabular}{@{}lc@{}}
+\toprule
+\textbf{Attack} & \textbf{Result}\\
+\midrule
+JPEG, quality 50 & detected\\
+Gaussian noise, $\sigma=3$ & detected\\
+Crop with offset (37, 53) & detected\\
+H.264, CRF 23 (64 frames) & all detected ($z\approx26$--$27$)\\
+Resize, rotation & not tested; expected to fail\\
+Blur, denoise, re-synthesis, frame averaging & not resistant\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Residual Risks}
+All safeguards are circumventable by a user who edits the code. The visible label can be cropped or inpainted; metadata is lost on re-encoding or platform upload; the provenance log is local and unsigned; the watermark key is in the source, so anyone can detect or strip the mark, and strong low-pass filtering or downscaling removes it. Further measures that we consider feasible but have not built are signed C2PA content credentials \cite{c2pa}, learned robust watermarks \cite{tancik2020stegastamp}, liveness-checked consent verification of the source face, and a deepfake-detector self-check on outputs. The last is limited by the poor generalisation of detectors to unseen generators \cite{rossler2019faceforensics,dolhansky2020dfdc}.
+
+%=====================================================================
+\section{Proposed Acceleration: KeySwap}\label{sec:keyswap}
+\emph{This section describes a proposal; no implementation or measurement exists yet.} In the default swap-only configuration the generator and amortised detection dominate the frame time, but once a restoration or blending feature is enabled, the cost grows sharply. KeySwap reduces generator calls by running the generator only on keyframes and propagating its output with motion estimated in the aligned face space (Fig.~\ref{fig:keyswap}).
+
+For a keyframe $k$, compute $S_k=G(A_k,z)$. For a non-key frame $t$, estimate dense flow $F_{t\leftarrow k}$ between the $128\times128$ grayscale crops using a classical estimator \cite{farneback2003,kroeger2016dis}. Global head motion is already removed by $M_t$, so the residual flow is small. The propagated output is
+\begin{equation}
+\hat S_t=\mathrm{warp}(S_k,F_{t\leftarrow k}),\label{eq:prop}
+\end{equation}
+which is pasted with the current $M_t$. A new keyframe is triggered when the masked photometric residual
+\begin{equation}
+r_t=\big\lVert m\odot\big(A_t-\mathrm{warp}(A_k,F_{t\leftarrow k})\big)\big\rVert_1\label{eq:res}
+\end{equation}
+exceeds a threshold $\tau$, when the occluded fraction exceeds $\rho$, when $t-k\ge K_{\max}$, or when the target identity changes. Mouth opening and blinks are the principal failure modes; they are handled by forcing a keyframe on large mouth-area change and by compositing the real mouth region through the existing mouth mask. In asynchronous mode this replaces the stale-crop hold with a motion-compensated hold. Because the method works on the outputs of frozen models, it needs no training; $\tau$ is the single speed--quality knob and is chosen by a sweep.
+
+A second, complementary direction is to specialise the generator for a fixed session identity: fold the constant latent $z$ into the graph, then apply TensorRT FP16 and identity-aware INT8 post-training quantisation \cite{tensorrt}. Generator PTQ is known to require task-aware calibration \cite{li2023qdiffusion,andreev2021ganquant}.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[node distance=0.4cm and 0.5cm]
+\node[io] (fr) {Frame $t$ aligned crop $A_t$};
+\node[blk,below=of fr] (flow) {Flow $F_{t\leftarrow k}$ to keyframe crop $A_k$};
+\node[blk,below=of flow] (res) {Residual $r_t$, occlusion, $t-k$};
+\node[dec,below=of res] (kf) {New keyframe?};
+\node[blk,right=1.0cm of kf] (g) {Run $G$ (and enhancer); store $S_k$, $A_k$};
+\node[blk,below=0.6cm of kf] (w) {Warp $S_k$ by $F_{t\leftarrow k}$};
+\node[blk,below=of w] (p) {Paste with current $M_t$};
+\draw[arr] (fr)--(flow); \draw[arr] (flow)--(res); \draw[arr] (res)--(kf);
+\draw[arr] (kf)--node[lab,above]{yes}(g);
+\draw[arr] (kf)--node[lab,left]{no}(w);
+\draw[arr] (g.south) |- (p.east);
+\draw[arr] (w)--(p);
+\end{tikzpicture}
+\caption{Proposed KeySwap scheduler: the generator runs only on error-selected keyframes.}
+\label{fig:keyswap}
+\end{figure}
+
+%=====================================================================
+\section{Evaluation Protocol and Results}\label{sec:eval}
+\subsection{Setup}
+The target platform is a laptop with an NVIDIA RTX 4060 (8 GB) running ONNX Runtime with the CUDA provider, at $640\times480$ capture. Every reported result must include the hardware, driver, CUDA, and runtime versions. Measurements use a fixed capture resolution, AC power, locked clocks where possible, and discard warm-up frames.
+
+\subsection{Metrics}
+\begin{itemize}
+\item \textbf{Throughput (FPS):} steady-state frames per second after warm-up.
+\item \textbf{Latency:} per-frame time from capture to display-ready frame, reported as p50 and p95.
+\item \textbf{Identity similarity:} cosine similarity, Eq.~\eqref{eq:cos}, between ArcFace embeddings of the swapped output and the source face, ideally also with an independent recogniser.
+\item \textbf{Perceptual and temporal quality:} LPIPS \cite{zhang2018lpips} against the per-frame baseline and a temporal warping error \cite{lai2018blind} for KeySwap.
+\item \textbf{Watermark:} PSNR, detection rate, and false-positive rate on unmarked content.
+\end{itemize}
+A standalone benchmark script measures per-stage times (detection, swap, paste-back) over 200 webcam frames. It uses the FP32 model without the application's CUDA-graph path and detects every third frame, so its numbers are not directly comparable to the live application; extending it to replay video and to report percentiles is planned.
+
+\subsection{Results}
+Throughput and fidelity numbers have not yet been measured. Table~\ref{tab:perf} is a template to be filled in.
+
+\begin{table}[t]
+\caption{Performance (RTX 4060 Laptop, $640\times480$) --- To Be Measured}\label{tab:perf}
+\centering
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Configuration} & \textbf{FPS} & \textbf{p50 / p95 (ms)} & \textbf{ID cos.}\\
+\midrule
+Swap only & -- & -- & --\\
+Swap + GPEN-256 & -- & -- & --\\
+Swap + GFPGAN-1024 & -- & -- & --\\
+Swap + KeySwap (proposed) & -- & -- & --\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\imgplaceholder{0.95\columnwidth}{3.6cm}
+\caption{Qualitative results: source face, target frame, and swapped output. (Images to be added.)}
+\label{fig:qual}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\imgplaceholder{0.95\columnwidth}{3.6cm}
+\caption{Graphical interface with the live preview, FPS badge, and safety tab. (Screenshot to be added.)}
+\label{fig:gui}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\imgplaceholder{0.95\columnwidth}{3.6cm}
+\caption{Visible label and invisible watermark detection output on a swapped frame. (Images to be added.)}
+\label{fig:wmres}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\imgplaceholder{0.95\columnwidth}{3.6cm}
+\caption{Latency and FPS trace over time from the exported metrics CSV. (Plot to be added.)}
+\label{fig:trace}
+\end{figure}
+
+\subsection{Ablations Planned}
+We will vary the detector size (160, 320, 640), the detection interval, the enhancer (none, GPEN-256, GFPGAN), the mouth mask and blending options, the synchronous versus asynchronous swap, and the KeySwap threshold $\tau$ and maximum interval $K_{\max}$.
+
+%=====================================================================
+\section{Ethics and Limitations}\label{sec:ethics}
+This work is published for research and education. We ask users to use only faces they own or have explicit, informed consent to use, to disclose all outputs as synthetic, and to comply with applicable law. The underlying insightface model weights are licensed for non-commercial research use only \cite{insightface}, and the software is released under the AGPL-3.0 licence inherited from Deep-Live-Cam \cite{deeplivecam}. We do not distribute generated content of real people. Releasing the instrumented system also lowers the barrier for study of detection and provenance, and we judge that documenting honest limits is preferable to presenting safeguards as stronger than they are.
+
+Limitations include: safeguards are local and removable; the invisible watermark carries one bit and is not robust to rescaling, rotation, or adversarial removal; the NSFW filter inspects only the target; performance and fidelity results are pending; and KeySwap is unimplemented.
+
+%=====================================================================
+\section{Conclusion}\label{sec:conclusion}
+We described and instrumented a real-time one-shot face-swapping system and added a layered set of safeguards: consent, fail-closed filtering, visible and invisible watermarks, metadata, and a local provenance log. The invisible watermark is cheap, imperceptible at 42.1 dB PSNR, and survives common compression and cropping, but, like all local mitigations, it cannot stop a determined adversary. Future work includes measuring the pipeline on target hardware, implementing KeySwap and identity-frozen quantised engines, and adding signed content credentials and more robust watermarking.
+
+\section*{Acknowledgment}
+This work builds on Deep-Live-Cam by hacksider and its contributors, and on the insightface, GFPGAN, and GPEN projects.
+
+\begin{thebibliography}{00}
+\bibitem{deeplivecam} hacksider and contributors, ``Deep-Live-Cam,'' GitHub repository, 2023. [Online]. Available: https://github.com/hacksider/Deep-Live-Cam
+\bibitem{insightface} J. Guo, J. Deng, X. An, J. Yu, and S. Zafeiriou, ``InsightFace: 2D and 3D face analysis project,'' GitHub repository. [Online]. Available: https://github.com/deepinsight/insightface
+\bibitem{guo2021scrfd} J. Guo, J. Deng, A. Lattas, and S. Zafeiriou, ``Sample and computation redistribution for efficient face detection,'' in \emph{Proc. ICLR}, 2022, arXiv:2105.04714.
+\bibitem{deng2019arcface} J. Deng, J. Guo, N. Xue, and S. Zafeiriou, ``ArcFace: Additive angular margin loss for deep face recognition,'' in \emph{Proc. IEEE/CVF CVPR}, 2019, pp. 4690--4699.
+\bibitem{chen2020simswap} R. Chen, X. Chen, B. Ni, and Y. Ge, ``SimSwap: An efficient framework for high fidelity face swapping,'' in \emph{Proc. ACM Multimedia}, 2020, arXiv:2106.06340.
+\bibitem{li2019faceshifter} L. Li, J. Bao, H. Yang, D. Chen, and F. Wen, ``FaceShifter: Towards high fidelity and occlusion aware face swapping,'' 2019, arXiv:1912.13457.
+\bibitem{shiohara2023blendface} K. Shiohara, X. Yang, and T. Taketomi, ``BlendFace: Re-designing identity encoders for face-swapping,'' in \emph{Proc. IEEE/CVF ICCV}, 2023, arXiv:2307.10854.
+\bibitem{xu2022mobilefaceswap} Z. Xu \emph{et al.}, ``MobileFaceSwap: A lightweight framework for video face swapping,'' in \emph{Proc. AAAI}, 2022, arXiv:2201.03808.
+\bibitem{livingswap2025} ``LivingSwap: Preserving source video realism in video face swapping,'' 2025, arXiv:2512.07951.
+\bibitem{streamingswap2026} Luo \emph{et al.}, ``StreamingSwap,'' 2026, arXiv:2610.26681, preprint.
+\bibitem{wang2021gfpgan} X. Wang, Y. Li, H. Zhang, and Y. Shan, ``Towards real-world blind face restoration with generative facial prior,'' in \emph{Proc. IEEE/CVF CVPR}, 2021, arXiv:2101.04061.
+\bibitem{yang2021gpen} T. Yang, P. Ren, X. Xie, and L. Zhang, ``GAN prior embedded network for blind face restoration in the wild,'' in \emph{Proc. IEEE/CVF CVPR}, 2021, arXiv:2105.06070.
+\bibitem{perez2003poisson} P. P\'erez, M. Gangnet, and A. Blake, ``Poisson image editing,'' \emph{ACM Trans. Graph.}, vol. 22, no. 3, pp. 313--318, 2003.
+\bibitem{zhu2017dff} X. Zhu, Y. Xiong, J. Dai, L. Yuan, and Y. Wei, ``Deep feature flow for video recognition,'' in \emph{Proc. IEEE CVPR}, 2017, arXiv:1611.07715.
+\bibitem{li2018lowlatency} Y. Li, J. Shi, and D. Lin, ``Low-latency video semantic segmentation,'' in \emph{Proc. IEEE/CVF CVPR}, 2018, arXiv:1804.00389.
+\bibitem{farneback2003} G. Farneb\"ack, ``Two-frame motion estimation based on polynomial expansion,'' in \emph{Proc. Scandinavian Conf. Image Analysis}, 2003, pp. 363--370.
+\bibitem{kroeger2016dis} T. Kroeger, R. Timofte, D. Dai, and L. Van Gool, ``Fast optical flow using dense inverse search,'' in \emph{Proc. ECCV}, 2016, arXiv:1603.03590.
+\bibitem{cox1997secure} I. J. Cox, J. Kilian, F. T. Leighton, and T. Shamoon, ``Secure spread spectrum watermarking for multimedia,'' \emph{IEEE Trans. Image Process.}, vol. 6, no. 12, pp. 1673--1687, 1997.
+\bibitem{tancik2020stegastamp} M. Tancik, B. Mildenhall, and R. Ng, ``StegaStamp: Invisible hyperlinks in physical photographs,'' in \emph{Proc. IEEE/CVF CVPR}, 2020, arXiv:1904.05343.
+\bibitem{c2pa} Coalition for Content Provenance and Authenticity, ``C2PA technical specification.'' [Online]. Available: https://c2pa.org
+\bibitem{rossler2019faceforensics} A. R\"ossler, D. Cozzolino, L. Verdoliva, C. Riess, J. Thies, and M. Nie\ss ner, ``FaceForensics++: Learning to detect manipulated facial images,'' in \emph{Proc. IEEE/CVF ICCV}, 2019, arXiv:1901.08971.
+\bibitem{dolhansky2020dfdc} B. Dolhansky \emph{et al.}, ``The DeepFake Detection Challenge (DFDC) dataset,'' 2020, arXiv:2006.07397.
+\bibitem{tolosana2020deepfakes} R. Tolosana, R. Vera-Rodriguez, J. Fierrez, A. Morales, and J. Ortega-Garcia, ``DeepFakes and beyond: A survey of face manipulation and fake detection,'' \emph{Information Fusion}, vol. 64, pp. 131--148, 2020.
+\bibitem{mirsky2021creation} Y. Mirsky and W. Lee, ``The creation and detection of deepfakes: A survey,'' \emph{ACM Comput. Surv.}, vol. 54, no. 1, 2021.
+\bibitem{zhang2018lpips} R. Zhang, P. Isola, A. A. Efros, E. Shechtman, and O. Wang, ``The unreasonable effectiveness of deep features as a perceptual metric,'' in \emph{Proc. IEEE/CVF CVPR}, 2018, arXiv:1801.03924.
+\bibitem{lai2018blind} W.-S. Lai, J.-B. Huang, O. Wang, E. Shechtman, E. Yumer, and M.-H. Yang, ``Learning blind video temporal consistency,'' in \emph{Proc. ECCV}, 2018, arXiv:1808.00449.
+\bibitem{li2023qdiffusion} X. Li \emph{et al.}, ``Q-Diffusion: Quantizing diffusion models,'' in \emph{Proc. IEEE/CVF ICCV}, 2023, arXiv:2302.04304.
+\bibitem{andreev2021ganquant} ``Quantization of generative adversarial networks for efficient inference,'' 2021, arXiv:2108.13996.
+\bibitem{onnxruntime} ONNX Runtime developers, ``ONNX Runtime,'' 2021. [Online]. Available: https://onnxruntime.ai
+\bibitem{tensorrt} NVIDIA, ``TensorRT developer guide.'' [Online]. Available: https://docs.nvidia.com/deeplearning/tensorrt
+\bibitem{opencv} G. Bradski, ``The OpenCV library,'' \emph{Dr. Dobb's Journal of Software Tools}, 2000.
+\bibitem{opennsfw} Yahoo, ``Open NSFW model,'' and B. Bedapudi, ``opennsfw2,'' GitHub repositories. [Online]. Available: https://github.com/bhky/opennsfw2
+\end{thebibliography}
+
+\end{document}
