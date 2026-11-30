@@ -90,6 +90,20 @@ except ImportError:  # modules/safety.py not available: labelling becomes a no-o
     def apply_watermark(frame):
         return frame
 
+try:
+    from modules.safety import apply_invisible_watermark
+except ImportError:  # engine not available: invisible marking becomes a no-op
+    def apply_invisible_watermark(frame):
+        return frame
+
+from modules.live_metrics import GpuPoller, LiveMetrics, SimilaritySampler
+
+# Defaults for flags owned by this UI (globals.py is edited elsewhere).
+if not hasattr(modules.globals, "show_metrics"):
+    modules.globals.show_metrics = True
+if not hasattr(modules.globals, "invisible_watermark"):
+    modules.globals.invisible_watermark = True
+
 
 # ─── constants ────────────────────────────────────────────────────────────
 
@@ -347,6 +361,8 @@ def save_switch_states():
         "fp_ui": modules.globals.fp_ui,
         "show_fps": modules.globals.show_fps,
         "watermark_output": modules.globals.watermark_output,
+        "invisible_watermark": getattr(modules.globals, "invisible_watermark", True),
+        "show_metrics": getattr(modules.globals, "show_metrics", True),
         "consent_acknowledged": modules.globals.consent_acknowledged,
         "live_async_swap": modules.globals.live_async_swap,
         "mouth_mask": modules.globals.mouth_mask,
@@ -379,6 +395,8 @@ def load_switch_states():
         modules.globals.fp_ui = state.get("fp_ui", {"face_enhancer": False})
         modules.globals.show_fps = state.get("show_fps", True)
         modules.globals.watermark_output = state.get("watermark_output", True)
+        modules.globals.invisible_watermark = state.get("invisible_watermark", True)
+        modules.globals.show_metrics = state.get("show_metrics", True)
         modules.globals.consent_acknowledged = state.get("consent_acknowledged", False) is True
         modules.globals.live_async_swap = state.get("live_async_swap", False)
         # Mouth mask always starts disabled (slider at 0) on launch,
@@ -794,7 +812,11 @@ class MainWindow(QMainWindow):
             "watermark_output", "Label output as AI-generated",
             "Stamp a visible 'AI-generated' label on preview, live and saved output. "
             "Recommended: it keeps synthetic media identifiable")
-        add_switches(g, [self.sw_nsfw, self.sw_watermark])
+        self.sw_invisible_wm = self._make_switch(
+            "invisible_watermark", "Invisible watermark (robust, survives re-encoding)",
+            "Embed an imperceptible provenance mark in preview, live and saved frames "
+            "that survives compression and re-encoding. Recommended")
+        add_switches(g, [self.sw_nsfw, self.sw_watermark, self.sw_invisible_wm])
         return card
 
     def _build_live_options(self, grid: QGridLayout) -> None:
@@ -870,6 +892,10 @@ class MainWindow(QMainWindow):
                 save_switch_states(),
             )
         )
+        self.sw_metrics = self._make_switch(
+            "show_metrics", "Show metrics panel",
+            "Show FPS, latency, identity similarity, GPU/CPU load next to the live preview")
+        grid.addWidget(self.sw_metrics, 4, 0, 1, 2)
         grid.addWidget(self.sw_mirror, 2, 0)
         grid.addWidget(self.sw_show_fps, 2, 1)
         grid.addWidget(self.sw_async_swap, 3, 0, 1, 2)
@@ -1249,6 +1275,8 @@ class PreviewWindow(QWidget):
         from modules.processors.frame.core import get_frame_processors_modules as _gfpm
         for fp in _gfpm(modules.globals.frame_processors):
             temp_frame = fp.process_frame(get_one_face(source_frame), temp_frame)
+        if getattr(modules.globals, "invisible_watermark", True):
+            temp_frame = apply_invisible_watermark(temp_frame)
         if modules.globals.watermark_output:
             temp_frame = apply_watermark(temp_frame)
         # Fit to current widget size while preserving aspect ratio.
@@ -1293,11 +1321,86 @@ class _CaptureWorker(QThread):
                     pass
 
 
+class MetricsPanel(QWidget):
+    """Compact live-metrics side panel; refreshed at ~4 Hz by its own timer."""
+
+    def __init__(self, metrics: LiveMetrics, gpu: GpuPoller, parent=None):
+        super().__init__(parent)
+        self._metrics = metrics
+        self._gpu = gpu
+        self.setFixedWidth(210)
+        lay = QVBoxLayout(self)
+        self._labels = {}
+        for key, title in (("fps", "FPS"), ("lat", "Latency p50 / p95"),
+                           ("sim", "Identity similarity"), ("gpu", "GPU util"),
+                           ("vram", "VRAM"), ("cpu", "CPU"), ("face", "Face detected")):
+            t = QLabel(_(title))
+            t.setStyleSheet("color: gray; font-size: 10px;")
+            v = QLabel("-")
+            v.setStyleSheet("font-weight: bold;")
+            lay.addWidget(t)
+            lay.addWidget(v)
+            self._labels[key] = v
+        self._labels["sim"].setToolTip(_("Cosine similarity to the source face: higher = closer to source"))
+        hint = QLabel(_("similarity: higher = closer to source"))
+        hint.setStyleSheet("color: gray; font-size: 9px;")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        lay.addStretch(1)
+        btn = QPushButton(_("Export metrics CSV"))
+        btn.clicked.connect(self._export)
+        lay.addWidget(btn)
+        try:
+            import psutil
+            self._psutil = psutil
+            psutil.cpu_percent(None)
+        except Exception:
+            self._psutil = None
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.refresh)
+        self._timer.start(250)
+
+    def refresh(self) -> None:
+        show = bool(getattr(modules.globals, "show_metrics", True))
+        self.setVisible(show)
+        if not show:
+            return
+        s = self._metrics.snapshot()
+        L = self._labels
+        f3 = lambda v: "n/a" if v is None else f"{v:.3f}"  # noqa: E731
+        L["fps"].setText(f"{s['fps']:.1f}")
+        L["lat"].setText("n/a" if s["p50"] is None else f"{s['p50']:.0f} / {s['p95']:.0f} ms")
+        L["sim"].setText(f"{f3(s['sim_last'])} (mean {f3(s['sim_mean'])})")
+        g = self._gpu
+        if g.available and g.util is not None:
+            L["gpu"].setText(f"{g.util:.0f} %")
+            L["vram"].setText(f"{g.mem_used:.0f} / {g.mem_total:.0f} MiB")
+        else:
+            L["gpu"].setText("n/a")
+            L["vram"].setText("n/a")
+        L["cpu"].setText("n/a" if self._psutil is None else f"{self._psutil.cpu_percent(None):.0f} %")
+        fd = self._metrics.face_detected
+        L["face"].setText("n/a" if fd is None else ("yes" if fd else "no"))
+
+    def _export(self) -> None:
+        path, _filter = QFileDialog.getSaveFileName(self, _("Export metrics CSV"), "live_metrics.csv", "CSV (*.csv)")
+        if path:
+            try:
+                self._metrics.export_csv(path)
+            except OSError as exc:
+                update_status(f"Could not write metrics: {exc}")
+
+    def stop(self) -> None:
+        self._timer.stop()
+
+
 class _ProcessingWorker(QThread):
     """Pulls raw frames, runs detect/swap/enhance, pushes processed frames."""
 
-    def __init__(self, capture_queue, processed_queue, stop_event, camera_fps: float):
+    def __init__(self, capture_queue, processed_queue, stop_event, camera_fps: float,
+                 metrics: Optional[LiveMetrics] = None):
         super().__init__()
+        self._metrics = metrics
         self._cq = capture_queue
         self._pq = processed_queue
         self._stop = stop_event
@@ -1320,6 +1423,8 @@ class _ProcessingWorker(QThread):
         cached_target_face = None
         cached_many_faces = None
         det_interval = max(1, round(self._fps * 0.08))
+        metrics = self._metrics
+        sampler = SimilaritySampler(metrics) if metrics is not None else None
 
         while not self._stop.is_set():
             try:
@@ -1464,10 +1569,29 @@ class _ProcessingWorker(QThread):
                     else:
                         temp_frame = fp.process_frame_v2(temp_frame)
 
+            # Sample the swapped output before any marking so labels can't skew it.
+            sim_frame = temp_frame if (
+                sampler is not None and getattr(modules.globals, "show_metrics", True)
+                and not modules.globals.map_faces and source_image is not None
+            ) else None
+            if getattr(modules.globals, "invisible_watermark", True):
+                temp_frame = apply_invisible_watermark(temp_frame)
             if modules.globals.watermark_output:
                 temp_frame = apply_watermark(temp_frame)
 
-            proc_ms = ema_update(proc_ms, (time.perf_counter() - frame_t0) * 1000.0)
+            frame_ms = (time.perf_counter() - frame_t0) * 1000.0
+            if metrics is not None:
+                row = metrics.record_frame(frame_ms)
+                if modules.globals.map_faces:
+                    metrics.face_detected = None
+                else:
+                    metrics.face_detected = bool(cached_many_faces) or cached_target_face is not None
+                if sim_frame is not None:
+                    # Non-blocking: copies only on sampled frames, drops if busy.
+                    sampler.maybe_submit(
+                        sim_frame, row, getattr(source_image, "normed_embedding", None)
+                    )
+            proc_ms = ema_update(proc_ms, frame_ms)
             current_time = time.time()
             frame_count += 1
             if current_time - prev_time >= fps_update_interval:
@@ -1491,6 +1615,8 @@ class _ProcessingWorker(QThread):
                 except queue.Full:
                     pass
 
+        if sampler is not None:
+            sampler.close()
         if async_swapper is not None:
             async_swapper.close()
 
@@ -1500,7 +1626,7 @@ class WebcamPreviewWindow(QWidget):
         super().__init__()
         self.setWindowTitle("Live Preview")
         self.resize(PREVIEW_DEFAULT_WIDTH, PREVIEW_DEFAULT_HEIGHT)
-        layout = QVBoxLayout(self)
+        layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self._image_label = QLabel()
         self._image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1520,6 +1646,12 @@ class WebcamPreviewWindow(QWidget):
             f"{self._cap.actual_height}@{camera_fps:.0f}fps"
         )
 
+        self._metrics = LiveMetrics()
+        self._gpu = GpuPoller()
+        self._metrics_panel = MetricsPanel(self._metrics, self._gpu)
+        self._metrics_panel.setVisible(bool(getattr(modules.globals, "show_metrics", True)))
+        layout.addWidget(self._metrics_panel, 0)
+
         self._capture_queue: queue.Queue = queue.Queue(maxsize=2)
         self._processed_queue: queue.Queue = queue.Queue(maxsize=2)
         self._stop_event = threading.Event()
@@ -1528,7 +1660,8 @@ class WebcamPreviewWindow(QWidget):
             self._cap, self._capture_queue, self._stop_event
         )
         self._processing_worker = _ProcessingWorker(
-            self._capture_queue, self._processed_queue, self._stop_event, camera_fps
+            self._capture_queue, self._processed_queue, self._stop_event, camera_fps,
+            self._metrics,
         )
         self._capture_worker.start()
         self._processing_worker.start()
@@ -1559,6 +1692,10 @@ class WebcamPreviewWindow(QWidget):
         stop_event = getattr(self, "_stop_event", None)
         if stop_event is not None:
             stop_event.set()
+        for name in ("_metrics_panel", "_gpu"):
+            obj = getattr(self, name, None)
+            if obj is not None:
+                (getattr(obj, "stop", None) or obj.close)()
         timer = getattr(self, "_timer", None)
         if timer is not None:
             try:

@@ -39,3 +39,22 @@ Honest limits: the watermark can be cropped or inpainted; metadata is lost on re
 - **Invisible robust watermarking** (DCT/DWT frequency-domain, or learned encoders such as StegaStamp): survives re-encoding and mild crops. Moderate-to-high effort; learned models need training and weights, and robustness against adversarial removal is limited.
 - **Face-consent verification**: require the source face to match a live, liveness-checked capture of the same person. Feasible with the existing face embeddings; liveness detection is the hard part and is spoofable.
 - **Deepfake-detector self-check**: run a detector on outputs and refuse or flag. Low integration cost, but detectors generalise poorly to new generators and add latency.
+
+### Invisible watermark
+
+`modules/safety.py: apply_invisible_watermark / detect_invisible_watermark`; on by default (`invisible_watermark`), independent of the visible label; `--no-invisible-watermark` disables it. Applied before the visible label at every call site (disk path, image output, video pipe).
+
+- **Method**: a keyed (fixed project seed) 128x128 px tile of +-1 PN cells (4x4 px each) is tiled over the frame and added to all BGR channels at +-2 levels with saturating uint8 add (cached per frame size; presence bit only, no payload).
+- **Detection** (blind): luma minus Gaussian blur, fold the image onto one 128x128 tile, FFT cross-correlate with the key tile; score = peak z against the correlation map, threshold 6. The peak position gives the crop offset. CLI: `python -m modules.safety detect <image_or_video>` (video: 10 sampled frames, majority verdict).
+- **Measured** (640x480 natural-ish synthetic content): PSNR 42.1 dB; embed 0.08 ms @640x480, 0.55 ms @1080p; z about 36 clean marked, unmarked frames z <= 3.8.
+
+| Attack | Result |
+|---|---|
+| JPEG quality 50 | detected |
+| Gaussian noise sigma 3 | detected |
+| Crop with offset (37,53) | detected |
+| H.264 CRF 23 (64 frames) | all detected, z about 26-27 |
+| Resize / heavy scaling, rotation | NOT tested to survive; the fixed pixel period breaks, expect failure |
+| Adversarial removal (blur, denoise, re-synthesis, averaging many frames) | not resistant |
+
+Limitations: a single bit of provenance ("made by this tool"), not a per-user ID; the key is in the source, so anyone can detect or strip it; strong low-pass filtering or downscaling removes it.

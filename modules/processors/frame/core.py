@@ -12,7 +12,7 @@ from tqdm import tqdm
 import modules
 import modules.globals
 from modules.face_analyser import get_one_face
-from modules.safety import apply_watermark
+from modules.safety import apply_watermark, apply_invisible_watermark
 
 FRAME_PROCESSORS_MODULES: List[ModuleType] = []
 FRAME_PROCESSORS_INTERFACE = [
@@ -374,6 +374,8 @@ def _run_pipe_pipeline(
                     except TypeError:
                         frame = fp.process_frame(source_face, frame)
 
+                if getattr(modules.globals, 'invisible_watermark', False):
+                    frame = apply_invisible_watermark(frame)
                 if getattr(modules.globals, 'watermark_output', False):
                     frame = apply_watermark(frame)
                 writer.stdin.write(frame.tobytes())

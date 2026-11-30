@@ -33,6 +33,7 @@ map_faces: bool = False          # Use source_target_map or simple_map for speci
 poisson_blend: bool = False      # Enable Poisson Blending for smoother face swaps
 color_correction: bool = False   # Enable color correction (implementation specific)
 nsfw_filter: bool = False
+invisible_watermark: bool = True  # Keyed invisible mark, independent of the visible label (modules/safety.py)
 watermark_output: bool = True    # Stamp a visible "AI-generated" label on output and live frames (modules/safety.py)
 consent_acknowledged: bool = False  # User accepted the responsible-use notice (persisted by the UI)
 

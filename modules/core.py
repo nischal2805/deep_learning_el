@@ -50,6 +50,7 @@ def parse_args() -> None:
     program.add_argument('--keep-frames', help='keep temporary frames', dest='keep_frames', action='store_true', default=False)
     program.add_argument('--many-faces', help='process every face', dest='many_faces', action='store_true', default=False)
     program.add_argument('--no-watermark', help='do not add the visible AI-GENERATED watermark and provenance metadata', dest='watermark_output', action='store_false', default=True)
+    program.add_argument('--no-invisible-watermark', help='do not embed the invisible robust watermark', dest='invisible_watermark', action='store_false', default=True)
     program.add_argument('--nsfw-filter', help='filter the NSFW image or video', dest='nsfw_filter', action='store_true', default=False)
     program.add_argument('--map-faces', help='map source target faces', dest='map_faces', action='store_true', default=False)
     program.add_argument('--mouth-mask', help='mask the mouth region', dest='mouth_mask', action='store_true', default=False)
@@ -84,6 +85,7 @@ def parse_args() -> None:
     modules.globals.mouth_mask = args.mouth_mask
     modules.globals.nsfw_filter = args.nsfw_filter
     modules.globals.watermark_output = args.watermark_output
+    modules.globals.invisible_watermark = args.invisible_watermark
     modules.globals.map_faces = args.map_faces
     modules.globals.video_encoder = args.video_encoder
     modules.globals.video_quality = args.video_quality
@@ -249,7 +251,7 @@ def start() -> None:
             update_status('Progressing...', frame_processor.NAME)
             frame_processor.process_image(modules.globals.source_path, modules.globals.output_path, modules.globals.output_path)
             release_resources()
-        if modules.globals.watermark_output:
+        if modules.globals.watermark_output or modules.globals.invisible_watermark:
             watermark_file(modules.globals.output_path)
         if is_image(modules.globals.target_path):
             log_provenance(modules.globals.source_path, modules.globals.target_path, modules.globals.output_path)
@@ -316,7 +318,7 @@ def start() -> None:
         fps_processing = total_frames / processing_time if processing_time > 0 else 0
         update_status(f'Frame processing completed in {processing_time:.2f}s ({fps_processing:.2f} fps)')
 
-        if modules.globals.watermark_output:
+        if modules.globals.watermark_output or modules.globals.invisible_watermark:
             update_status('Watermarking frames...')
             for frame_path in temp_frame_paths:
                 watermark_file(frame_path)

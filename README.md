@@ -1,9 +1,5 @@
 # Real-Time One-Shot Face Swapping: A Responsible, Instrumented Deep-Live-Cam
 
-<p align="center">
-  <img src="media/demo.gif" alt="Demo GIF" width="720">
-</p>
-
 > Academic Deep Learning project. For research and education only. Read [Ethics & responsible use](#2-ethics--responsible-use) before running anything.
 
 ## Abstract
@@ -99,11 +95,11 @@ flowchart LR
 ```bash
 git clone https://github.com/nischal2805/deep_learning_el.git
 cd deep_learning_el
-python -m venv venv
-# Windows:  venv\Scripts\activate
-# Linux/macOS:  source venv/bin/activate
-pip install -r requirements.txt
+uv venv .venv --python 3.11
+uv pip install --python .venv/Scripts/python.exe -r requirements.txt   # Linux/macOS: .venv/bin/python
 ```
+
+[uv](https://docs.astral.sh/uv/) is the recommended installer. Plain `python -m venv` + `pip install -r requirements.txt` also works.
 
 macOS (Apple Silicon): `brew install python@3.14 python-tk@3.14`, then create the venv with `python3.14` and install as above.
 
@@ -124,7 +120,16 @@ The rest of that Hugging Face repository (~100 GB) is **not** needed. `benchmark
 
 **CPU** (works everywhere, slowest): `python run.py`. First run downloads models.
 
-**CUDA (NVIDIA)**
+**CUDA (NVIDIA), no system CUDA install needed (tested on RTX 4060 Laptop)**
+
+```bash
+uv pip install --python .venv/Scripts/python.exe "onnxruntime-gpu[cuda,cudnn]==1.26.0"
+.venv/Scripts/python.exe run.py --execution-provider cuda
+```
+
+The `[cuda,cudnn]` extra installs CUDA 12 and cuDNN as pip wheels, and `run.py` registers their DLL folders at startup.
+
+**CUDA (NVIDIA), system toolkit (upstream method)**
 
 1. Install [CUDA Toolkit 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive).
 2. Install [cuDNN](https://developer.nvidia.com/rdp/cudnn-archive) for CUDA 12.x (v8.9.7 per upstream) and put its `bin` directory on `PATH`.
@@ -266,7 +271,7 @@ The full proposal is in **[docs/research/optimization_proposal.md](docs/research
 ├── docs/
 │   ├── SAFETY.md               # threat model and mitigations
 │   └── research/optimization_proposal.md
-├── media/                      # demo GIFs and images
+├── media/                      # images
 ├── models/                     # ONNX models (downloaded)
 ├── locales/                    # UI translations
 ├── modules/
@@ -285,20 +290,6 @@ The full proposal is in **[docs/research/optimization_proposal.md](docs/research
 │       └── _onnx_enhancer.py
 └── tests/                      # pytest suite (incl. test_safety.py, test_ui_fps_badge.py)
 ```
-
-## Citation
-
-```bibtex
-@misc{deep_learning_el,
-  author       = {<Your Name>},
-  title        = {Real-Time One-Shot Face Swapping: A Responsible, Instrumented Deep-Live-Cam},
-  year         = {2026},
-  howpublished = {\url{https://github.com/nischal2805/deep_learning_el}},
-  note         = {Derivative of Deep-Live-Cam (https://github.com/hacksider/Deep-Live-Cam), AGPL-3.0}
-}
-```
-
-Please also cite or acknowledge the upstream Deep-Live-Cam project and insightface.
 
 ## Licence
 
