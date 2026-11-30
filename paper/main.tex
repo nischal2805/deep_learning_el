@@ -66,7 +66,7 @@ rajatha@rvce.edu.in}
 \maketitle
 
 \begin{abstract}
-Real-time face swapping from a single source photograph is now feasible on a consumer laptop, which also lowers the cost of impersonation, fraud, and non-consensual imagery. We present a real-time one-shot face-swapping system, engineered on top of the open-source Deep-Live-Cam framework, in which misuse safeguards are built into every output path. The system combines SCRFD face detection, ArcFace identity embedding, the one-shot inswapper generator, mask-based paste-back, and optional GFPGAN or GPEN face restoration, behind a redesigned graphical interface with a live metrics panel that reports smoothed frames per second, latency percentiles, and sampled identity similarity. We add a layered safety design: a first-launch consent gate, a fail-closed NSFW filter, a visible AI-generated label, container metadata, a local hash-based provenance log, and a keyed invisible spread-spectrum watermark with a blind FFT-based detector. The invisible watermark is imperceptible (42.1 dB PSNR) and remained detectable after JPEG compression, additive noise, cropping, and H.264 encoding in our tests. We state the threat model and the limits of each safeguard openly, and we propose a training-free keyframe-propagation method to accelerate generation. Throughput and identity-fidelity measurements are in progress and are not claimed here.
+Real-time face swapping from a single source photograph is now feasible on a consumer laptop, which also lowers the cost of impersonation, fraud, and non-consensual imagery. We present a real-time one-shot face-swapping system, in which misuse safeguards are built into every output path. The system combines SCRFD face detection, ArcFace identity embedding, the one-shot inswapper generator, mask-based paste-back, and optional GFPGAN or GPEN face restoration, behind a redesigned graphical interface with a live metrics panel that reports smoothed frames per second, latency percentiles, and sampled identity similarity. We add a layered safety design: a first-launch consent gate, a fail-closed NSFW filter, a visible AI-generated label, container metadata, a local hash-based provenance log, and a keyed invisible spread-spectrum watermark with a blind FFT-based detector. The invisible watermark is imperceptible (42.1 dB PSNR) and remained detectable after JPEG compression, additive noise, cropping, and H.264 encoding in our tests. We state the threat model and the limits of each safeguard openly, and we propose a training-free keyframe-propagation method to accelerate generation. Throughput and identity-fidelity measurements are in progress and are not claimed here.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -77,7 +77,7 @@ face swapping, deepfake, real-time inference, ONNX Runtime, responsible AI, invi
 \section{Introduction}
 Generative face swapping has moved from offline, per-identity training pipelines to one-shot models that need only one photograph of the source person and run at interactive frame rates. Together with a webcam and a virtual-camera driver, these systems enable live impersonation during video calls. The same technology supports legitimate uses such as entertainment, privacy-preserving video, and the creation of data for deepfake-detection research \cite{rossler2019faceforensics,dolhansky2020dfdc,tolosana2020deepfakes,mirsky2021creation}.
 
-We engineered a real-time face-swapping system on top of the open-source Deep-Live-Cam framework \cite{deeplivecam} and, because the same capability enables serious harm, built safeguards into it from the start rather than adding them afterwards. This paper describes that system: its architecture and implementation, the instrumentation we added to measure it, and the safety layer that accompanies every output.
+We built a real-time face-swapping system on an open-source foundation \cite{deeplivecam} and, because the same capability enables serious harm, built safeguards into it from the start rather than adding them afterwards. This paper describes that system: its architecture and implementation, the instrumentation we added to measure it, and the safety layer that accompanies every output.
 
 Existing open-source tools ship with little instrumentation and with weak or optional safeguards. Our goal was a system that is practical to run and study on a consumer laptop and whose outputs are accountable by default.
 
@@ -89,7 +89,7 @@ Our contributions are as follows.
 \item A keyed invisible spread-spectrum watermark with a blind, FFT-based detector, with its measured robustness and its limits stated explicitly.
 \item A proposal for training-free keyframe propagation (KeySwap) to reduce generator calls, with an evaluation protocol.
 \end{enumerate}
-The face-swapping pipeline itself builds on Deep-Live-Cam and on the insightface models; Section~\ref{sec:system} separates the components we adopt from those we added. We report only quantities that have been measured, and sections that would contain further results are marked as pending.
+Section~\ref{sec:system} describes the system and credits the upstream components it uses. We report only quantities that have been measured, and sections that would contain further results are marked as pending.
 
 The rest of the paper is organised as follows. Section~\ref{sec:related} reviews related work. Section~\ref{sec:threat} states the threat model. Section~\ref{sec:system} describes the system, and Section~\ref{sec:safety} the safeguards. Section~\ref{sec:keyswap} proposes KeySwap. Section~\ref{sec:eval} gives the evaluation protocol and results placeholders, Section~\ref{sec:discussion} discusses design trade-offs, Section~\ref{sec:ethics} covers ethics and limitations, and Section~\ref{sec:conclusion} concludes.
 
@@ -113,7 +113,7 @@ We assume a user who runs the software locally. Because the code is open source 
 \section{System Description}\label{sec:system}
 
 \subsection{Pipeline Overview}
-The generative core of the system is the Deep-Live-Cam pipeline \cite{deeplivecam} with the insightface detection, recognition, and swapping models \cite{insightface}, which we adopt. Our engineering contributions are the redesigned interface, the live metrics module, the model-download hardening, the safety layer, and the packaging and test suite described below.
+The generative core uses the Deep-Live-Cam pipeline \cite{deeplivecam} with the insightface models \cite{insightface}. The interface, live metrics, model-download hardening, safety layer, packaging, and test suite described below are our work.
 
 Fig.~\ref{fig:arch} shows the end-to-end pipeline. A source photograph is processed once, producing a 512-dimensional identity latent. For every target frame (image, video, or webcam), SCRFD detects the face, a 5-point similarity transform aligns it to a $128\times128$ crop, and the one-shot generator produces a swapped crop conditioned on the identity latent. The result is composited back into the frame through a feathered elliptical alpha mask (with optional Poisson blending and an optional mouth mask), optionally restored by GFPGAN or GPEN, and finally passed through the safety layer before display or encoding.
 
@@ -550,7 +550,7 @@ Limitations include: safeguards are local and removable; the invisible watermark
 
 %=====================================================================
 \section{Conclusion}\label{sec:conclusion}
-We engineered a real-time one-shot face-swapping system with misuse safeguards built into every output path: consent, fail-closed filtering, visible and invisible watermarks, metadata, and a local provenance log. The invisible watermark is cheap, imperceptible at 42.1 dB PSNR, and survives common compression and cropping, but, like all local mitigations, it cannot stop a determined adversary. Future work includes measuring the system on the target hardware, implementing KeySwap and identity-frozen quantised engines, and adding signed content credentials and more robust watermarking.
+We built a real-time one-shot face-swapping system with misuse safeguards built into every output path: consent, fail-closed filtering, visible and invisible watermarks, metadata, and a local provenance log. The invisible watermark is cheap, imperceptible at 42.1 dB PSNR, and survives common compression and cropping, but, like all local mitigations, it cannot stop a determined adversary. Future work includes measuring the system on the target hardware, implementing KeySwap and identity-frozen quantised engines, and adding signed content credentials and more robust watermarking.
 
 \section*{Acknowledgment}
 Our system is built on Deep-Live-Cam by hacksider and its contributors, and uses the insightface, GFPGAN, and GPEN projects. We thank their authors.
