@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>N-Body GPU Lab</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="gpu"></canvas>
+
+<header id="topbar">
+  <div class="brand"><span class="logo"></span><b>N-BODY</b><i>// GPU LAB</i></div>
+  <div class="chips">
+    <span class="chip" id="chip-adapter">detecting GPU…</span>
+    <span class="chip accent" id="chip-backend">—</span>
+    <span class="chip" id="chip-n">—</span>
+  </div>
+</header>
+
+<aside class="panel" id="controls">
+  <section>
+    <h3>Scenario</h3>
+    <select id="scenario">
+      <option value="spiral">Spiral galaxy</option>
+      <option value="collision">Galaxy collision</option>
+      <option value="plummer">Globular cluster (Plummer)</option>
+      <option value="binary">Binary black-hole disk</option>
+      <option value="collapse">Cold collapse</option>
+      <option value="solar">Solar system + belt</option>
+    </select>
+    <label>Bodies <output id="o-n"></output></label>
+    <input type="range" id="n" min="10" max="18" step="0.5" value="14">
+    <button id="reset" class="wide">Re-seed universe</button>
+  </section>
+
+  <section>
+    <h3>Compute backend</h3>
+    <div class="cards" id="backends"></div>
+    <div class="row">
+      <label>Workgroup size</label>
+      <select id="wg"><option>64</option><option>128</option><option selected>256</option></select>
+    </div>
+    <div class="row cpu-only">
+      <label>CPU threads <output id="o-threads"></output></label>
+      <input type="range" id="threads" min="1" max="16" value="4">
+    </div>
+    <div class="row bh-only">
+      <label>Opening angle θ <output id="o-theta"></output></label>
+      <input type="range" id="theta" min="0.2" max="1.2" step="0.05" value="0.6">
+    </div>
+  </section>
+
+  <section>
+    <h3>Physics</h3>
+    <label>Time step <output id="o-dt"></output></label>
+    <input type="range" id="dt" min="0.0005" max="0.02" step="0.0005" value="0.004">
+    <label>Softening ε <output id="o-eps"></output></label>
+    <input type="range" id="eps" min="0.01" max="0.5" step="0.01" value="0.08">
+    <label>Sub-steps / frame <output id="o-sub"></output></label>
+    <input type="range" id="sub" min="1" max="8" step="1" value="1">
+  </section>
+
+  <section>
+    <h3>Visuals</h3>
+    <select id="color">
+      <option value="0">Color: velocity</option>
+      <option value="1">Color: workgroup ID (data decomposition)</option>
+      <option value="2">Color: warp / subgroup ID (32 lanes)</option>
+      <option value="3">Color: acceleration (force heat)</option>
+      <option value="4">Color: starlight</option>
+    </select>
+    <label>Particle size <output id="o-size"></output></label>
+    <input type="range" id="size" min="0.01" max="0.3" step="0.005" value="0.06">
+    <label>Exposure <output id="o-exp"></output></label>
+    <input type="range" id="exposure" min="0.2" max="4" step="0.1" value="1.2">
+    <label>Motion trails <output id="o-trail"></output></label>
+    <input type="range" id="trail" min="0" max="0.97" step="0.01" value="0.75">
+    <label class="check"><input type="checkbox" id="spin" checked> Auto-orbit camera</label>
+  </section>
+</aside>
+
+<aside class="panel" id="telemetry">
+  <h3>Telemetry</h3>
+  <div class="metrics">
+    <div><small>FPS</small><b id="m-fps">0</b></div>
+    <div><small>Step</small><b id="m-step">0</b><em>ms</em></div>
+    <div><small>Interactions/s</small><b id="m-ips">0</b></div>
+    <div><small>Throughput</small><b id="m-flops">0</b><em>GFLOP/s</em></div>
+  </div>
+  <div class="timing-src" id="m-src">timing: —</div>
+  <canvas id="spark" height="60"></canvas>
+
+  <h3>Parallel architecture</h3>
+  <canvas id="arch" height="190"></canvas>
+  <div class="arch-text" id="arch-text"></div>
+
+  <details id="inspector">
+    <summary>Kernel inspector <span id="k-name"></span></summary>
+    <pre id="k-src"></pre>
+  </details>
+</aside>
+
+<nav id="dock">
+  <button id="play" title="Play / pause (Space)">❚❚</button>
+  <button id="step" title="Single step (S)">⏭</button>
+  <button id="btn-reset" title="Re-seed (R)">↺</button>
+  <span class="sep"></span>
+  <button id="hole" title="Black-hole tool: hold Shift + drag on the scene (B)">◉ Black hole</button>
+  <button id="shot" title="Screenshot (P)">⎙ Capture</button>
+  <button id="bench" title="Benchmark suite">▤ Benchmark</button>
+  <button id="ui" title="Toggle panels (H)">☰</button>
+</nav>
+
+<div id="hint">drag: orbit · wheel: zoom · shift+drag: gravity well</div>
+<div id="toast"></div>
+
+<div id="modal" class="hidden">
+  <div class="modal-card">
+    <header><h2>Scaling benchmark · CPU vs GPU</h2><button id="bench-close">✕</button></header>
+    <p class="muted">Each backend is timed on identical spiral-galaxy data for a range of N. GPU times use
+      queue completion (or hardware timestamps when available); CPU times include worker dispatch. CPU runs
+      stop once a step exceeds 1.5&nbsp;s.</p>
+    <div class="bench-cfg" id="bench-cfg"></div>
+    <button id="bench-run" class="wide">Run benchmark</button>
+    <canvas id="bench-chart" height="300"></canvas>
+    <div id="bench-table"></div>
+  </div>
+</div>
+
+<div id="nogpu" class="hidden">
+  <div class="modal-card">
+    <h2>WebGPU unavailable</h2>
+    <p>This lab runs its compute kernels on your GPU through WebGPU. Open it in a recent Chrome or Edge
+      (or Firefox Nightly / Safari 18+), served over <code>http://localhost</code> — see the README.</p>
+    <p class="muted" id="nogpu-reason"></p>
+  </div>
+</div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
