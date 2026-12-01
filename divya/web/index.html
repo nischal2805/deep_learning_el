@@ -69,6 +69,7 @@
       <option value="2">Color: warp / subgroup ID (32 lanes)</option>
       <option value="3">Color: acceleration (force heat)</option>
       <option value="4">Color: starlight</option>
+      <option value="5">Color: Morton / Z-order rank (thread order)</option>
     </select>
     <label>Particle size <output id="o-size"></output></label>
     <input type="range" id="size" min="0.01" max="0.3" step="0.005" value="0.06">
@@ -77,6 +78,11 @@
     <label>Motion trails <output id="o-trail"></output></label>
     <input type="range" id="trail" min="0" max="0.97" step="0.01" value="0.75">
     <label class="check"><input type="checkbox" id="spin" checked> Auto-orbit camera</label>
+    <div class="gbh-only">
+      <label class="check"><input type="checkbox" id="tree"> Show Barnes–Hut tree (live GPU nodes)</label>
+      <label>Tree detail: min cell <output id="o-treemin"></output></label>
+      <input type="range" id="treemin" min="0.05" max="3" step="0.05" value="0.6">
+    </div>
   </section>
 </aside>
 
@@ -94,6 +100,12 @@
   <h3>Parallel architecture</h3>
   <canvas id="arch" height="190"></canvas>
   <div class="arch-text" id="arch-text"></div>
+
+  <div class="gbh-only acc">
+    <h3>Force accuracy</h3>
+    <button id="acc-btn">Measure Barnes–Hut error vs exact O(N²)</button>
+    <div id="acc-out" class="timing-src">compares every body's acceleration on the same snapshot</div>
+  </div>
 
   <details id="inspector">
     <summary>Kernel inspector <span id="k-name"></span></summary>
@@ -125,6 +137,12 @@
     <button id="bench-run" class="wide">Run benchmark</button>
     <canvas id="bench-chart" height="300"></canvas>
     <div id="bench-table"></div>
+    <h3 style="margin-top:18px">Accuracy vs speed · Barnes–Hut opening angle θ</h3>
+    <p class="muted">Uses the current scenario (N capped at 65,536). For each θ the GPU tree code is timed and its
+      per-body force error is measured against the exact tiled kernel on the same snapshot.</p>
+    <button id="sweep-run" class="wide">Run θ sweep (accuracy vs speed)</button>
+    <canvas id="sweep-chart" height="280"></canvas>
+    <button id="bench-csv" class="wide">⇩ Export all results as CSV</button>
   </div>
 </div>
 

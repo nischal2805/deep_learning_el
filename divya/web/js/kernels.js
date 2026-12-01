@@ -1,10 +1,11 @@
 // WGSL compute kernels. Each one is a WebGPU port of a classic CUDA N-body strategy.
-// Body layout: pos = vec4(x, y, z, mass), vel = vec4(vx, vy, vz, |a|).
+// Body layout: pos = vec4(x, y, z, mass), vel = vec4(vx, vy, vz, |a|),
+//              acc = vec4(ax, ay, az, thread index that processed the body).
 // Positions are ping-ponged (posIn -> posOut) so no thread ever reads a position another
 // thread already overwrote in the same step — the original CUDA direct-sum kernel updated
 // bodies in place, which is a read-after-write race across blocks.
 
-const COMMON = /* wgsl */ `
+export const COMMON = /* wgsl */ `
 struct Params {
   n        : u32,
   dt       : f32,
@@ -12,12 +13,15 @@ struct Params {
   G        : f32,
   attractor: vec4f,   // xyz = gravity-well position, w = mass (0 = off)
   damping  : f32,
-  _p0 : f32, _p1 : f32, _p2 : f32,
+  theta    : f32,     // Barnes–Hut opening angle
+  nPad     : u32,     // n rounded up to a power of two (sort size)
+  _p2      : f32,
 };
 @group(0) @binding(0) var<uniform>             P      : Params;
 @group(0) @binding(1) var<storage, read>       posIn  : array<vec4f>;
 @group(0) @binding(2) var<storage, read_write> posOut : array<vec4f>;
 @group(0) @binding(3) var<storage, read_write> vel    : array<vec4f>;
+@group(0) @binding(4) var<storage, read_write> accOut : array<vec4f>;
 
 override WG : u32 = 256u;
 
@@ -29,8 +33,9 @@ fn interact(p : vec3f, q : vec4f, eps2 : f32) -> vec3f {
   return d * (q.w * inv * inv * inv);
 }
 
-// Symplectic (semi-implicit) Euler: energy-stable, unlike the explicit Euler of the original.
-fn integrate(i : u32, p : vec4f, accIn : vec3f) {
+// Semi-implicit (symplectic) Euler — v first, then x with the new v — same scheme as the original.
+// lane = global thread index that computed body i (differs from i once bodies are Morton-sorted).
+fn integrate(i : u32, p : vec4f, accIn : vec3f, lane : u32) {
   var a = accIn * P.G;
   if (P.attractor.w > 0.0) {
     a += interact(p.xyz, P.attractor, P.eps2 + 0.05) * P.G;
@@ -38,6 +43,7 @@ fn integrate(i : u32, p : vec4f, accIn : vec3f) {
   let v = (vel[i].xyz + a * P.dt) * P.damping;
   posOut[i] = vec4f(p.xyz + v * P.dt, p.w);
   vel[i]    = vec4f(v, length(a));
+  accOut[i] = vec4f(a, f32(lane));
 }
 `;
 
@@ -74,7 +80,7 @@ fn main(@builtin(global_invocation_id) gid : vec3u,
   }
   // Barriers above are in uniform control flow (no early return before them) —
   // the original CUDA kernel called __syncthreads() inside "if (i < n)", which is undefined.
-  if (valid) { integrate(i, p, acc); }
+  if (valid) { integrate(i, p, acc, i); }
 }`,
   },
 
@@ -105,7 +111,7 @@ fn main(@builtin(global_invocation_id)   gid  : vec3u,
       acc += interact(p.xyz, subgroupShuffle(mine, k), P.eps2);   // == __shfl_sync
     }
   }
-  if (valid) { integrate(i, p, acc); }
+  if (valid) { integrate(i, p, acc, i); }
 }`,
   },
 
@@ -126,7 +132,7 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
   for (var j = 0u; j < P.n; j++) {
     acc += interact(p.xyz, posIn[j], P.eps2);   // N global reads per thread
   }
-  integrate(i, p, acc);
+  integrate(i, p, acc, i);
 }`,
   },
 };
@@ -143,10 +149,14 @@ struct Cam {
   bright : f32,
   massRef : f32,
   vRef : f32,
+  n : f32,
+  treeMin : f32,
+  treeGain : f32,
 };
 @group(0) @binding(0) var<uniform>       C   : Cam;
 @group(0) @binding(1) var<storage, read> pos : array<vec4f>;
 @group(0) @binding(2) var<storage, read> vel : array<vec4f>;
+@group(0) @binding(3) var<storage, read> acc : array<vec4f>;
 
 struct VO { @builtin(position) p : vec4f, @location(0) uv : vec2f, @location(1) col : vec3f };
 
@@ -173,8 +183,10 @@ fn hue(h : f32) -> vec3f { return clamp(abs(fract(h + vec3f(0.0, 2.0/3.0, 1.0/3.
       let t = clamp(length(V.xyz) / C.vRef, 0.0, 1.0);
       col = pal(t * 0.75, vec3f(0.5), vec3f(0.5), vec3f(1.0), vec3f(0.62, 0.48, 0.36)) * (0.4 + 0.8 * t);
     }
-    case 1u: { col = hue(hash(ii / C.wg)) * 0.9 + 0.1; }          // workgroup / block ID
-    case 2u: { col = hue(hash(ii / 32u + 17u)) * 0.9 + 0.1; }     // warp / subgroup ID
+    // thread that processed this body: == ii for direct sum, Morton rank for GPU Barnes–Hut
+    case 1u: { col = hue(hash(u32(acc[ii].w) / C.wg)) * 0.9 + 0.1; }      // workgroup / block ID
+    case 2u: { col = hue(hash(u32(acc[ii].w) / 32u + 17u)) * 0.9 + 0.1; } // warp / subgroup ID
+    case 5u: { col = hue(acc[ii].w / C.n * 0.85) * 0.9 + 0.1; }            // position along the Z-order curve
     case 3u: { // force heat
       let t = clamp(log2(1.0 + V.w) / 6.0, 0.0, 1.0);
       col = mix(vec3f(0.15, 0.1, 0.6), vec3f(1.0, 0.35, 0.1), t) + vec3f(1.0, 0.9, 0.6) * t * t;
@@ -223,4 +235,31 @@ struct FO { @builtin(position) p : vec4f, @location(0) uv : vec2f };
   c = pow(c * v, vec3f(1.0 / 2.2)) + vec3f(0.006, 0.008, 0.02);
   return vec4f(c, 1.0);
 }
+`;
+
+// Barnes–Hut tree overlay: one instance per internal node, 12 box edges = 24 line vertices.
+export const TREE_WGSL = /* wgsl */ `
+struct Cam {
+  view : mat4x4f, proj : mat4x4f, viewport : vec2f, size : f32, mode : u32, wg : u32,
+  bright : f32, massRef : f32, vRef : f32, n : f32, treeMin : f32, treeGain : f32,
+};
+struct Node { com : vec4f, lo : vec4f, hi : vec4f };
+@group(0) @binding(0) var<uniform>       C     : Cam;
+@group(0) @binding(1) var<storage, read> nodes : array<Node>;
+struct VO { @builtin(position) p : vec4f, @location(0) col : vec3f };
+fn hue(h : f32) -> vec3f { return clamp(abs(fract(h + vec3f(0.0, 2.0/3.0, 1.0/3.0)) * 6.0 - 3.0) - 1.0, vec3f(0.0), vec3f(1.0)); }
+@vertex fn vs(@builtin(vertex_index) vi : u32, @builtin(instance_index) ii : u32) -> VO {
+  var E = array<u32, 24>(0u,1u, 2u,3u, 4u,5u, 6u,7u, 0u,2u, 1u,3u, 4u,6u, 5u,7u, 0u,4u, 1u,5u, 2u,6u, 3u,7u);
+  let N = nodes[ii];
+  let c = E[vi];
+  let w = mix(N.lo.xyz, N.hi.xyz, vec3f(f32(c & 1u), f32((c >> 1u) & 1u), f32((c >> 2u) & 1u)));
+  let ext = N.hi.xyz - N.lo.xyz;
+  let s = max(ext.x, max(ext.y, ext.z));
+  let a = smoothstep(C.treeMin, C.treeMin * 3.0, s) * C.treeGain;
+  var o : VO;
+  o.p = select(vec4f(2.0, 2.0, 2.0, 1.0), C.proj * C.view * vec4f(w, 1.0), a > 0.001);
+  o.col = (hue(0.5 + 0.08 * log2(max(s, 1e-3))) * 0.8 + 0.2) * a * 0.12;
+  return o;
+}
+@fragment fn fs(i : VO) -> @location(0) vec4f { return vec4f(i.col, 1.0); }
 `;

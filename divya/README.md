@@ -19,12 +19,13 @@ In addition to the algorithms, this project includes both CPU and CUDA versions 
 
 ## ✨ New: N-Body GPU Lab (WebGPU)
 
-[`web/`](web/) is an interactive browser front-end that runs the simulation in **WebGPU compute shaders** on any modern GPU (no CUDA needed). You can hot-swap between a tiled shared-memory kernel, a subgroup-shuffle (warp) kernel, a naive kernel, multithreaded CPU direct sum and parallel Barnes–Hut. It includes:
+[`web/`](web/) is an interactive browser front-end that runs the simulation in **WebGPU compute shaders** on any modern GPU (no CUDA needed). You can hot-swap between a tiled shared-memory kernel, a subgroup-shuffle (warp) kernel, a naive kernel, a **fully-GPU Barnes–Hut** (Morton sort + Karras parallel radix tree), multithreaded CPU direct sum and parallel CPU Barnes–Hut. It includes:
 - live GPU-timestamp telemetry
 - an animated parallel-architecture view
 - workgroup and warp ID colouring
 - a WGSL kernel inspector
 - a CPU-vs-GPU scaling benchmark
+- a Barnes–Hut force-accuracy probe, θ accuracy-vs-speed sweep, per-phase GPU profiler and live tree overlay
 
 Run `python -m http.server` inside `web/` and open http://localhost:8000. See [web/README.md](web/README.md).
 

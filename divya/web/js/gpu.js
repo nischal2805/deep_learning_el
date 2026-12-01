@@ -1,4 +1,5 @@
-import { KERNELS, PARTICLE_WGSL, POST_WGSL } from './kernels.js';
+import { KERNELS, PARTICLE_WGSL, POST_WGSL, TREE_WGSL } from './kernels.js';
+import { prepareBH, BarnesHutGPU } from './bh.js';
 
 export async function initGPU() {
   if (!navigator.gpu) throw new Error('navigator.gpu is missing (needs a secure context: http://localhost or https).');
@@ -26,6 +27,7 @@ export async function initGPU() {
 const pipeCache = new Map();
 // Async compile surfaces WGSL/validation errors as a rejected promise (used to probe kernels).
 export async function preparePipeline(device, kernel, wg) {
+  if (kernel === 'bh') { const p = await prepareBH(device); pipeCache.set('bh', p); return p; }
   const key = kernel + ':' + wg;
   if (pipeCache.has(key)) return pipeCache.get(key);
   const module = device.createShaderModule({ code: KERNELS[kernel].code, label: key });
@@ -54,6 +56,10 @@ export class GpuSim {
     const bytes = n * 16;
     this.pos = [0, 1].map(k => d.createBuffer({ size: bytes, usage: S.STORAGE | S.COPY_DST | S.COPY_SRC, label: 'pos' + k }));
     this.vel = d.createBuffer({ size: bytes, usage: S.STORAGE | S.COPY_DST | S.COPY_SRC, label: 'vel' });
+    // acc.w = index of the thread that processed the body (identity until Morton sorting reorders work)
+    this.acc = d.createBuffer({ size: bytes, usage: S.STORAGE | S.COPY_DST | S.COPY_SRC, label: 'acc' });
+    const lane = new Float32Array(n * 4); for (let i = 0; i < n; i++) lane[i * 4 + 3] = i;
+    d.queue.writeBuffer(this.acc, 0, lane);
     this.params = d.createBuffer({ size: 48, usage: S.UNIFORM | S.COPY_DST });
     this.cur = 0;
     this.bindCache = new Map();
@@ -69,10 +75,11 @@ export class GpuSim {
     this.device.queue.writeBuffer(this.pos[this.cur], 0, pos);
     if (vel) this.device.queue.writeBuffer(this.vel, 0, vel);
   }
-  setParams({ dt, eps, G = 1, attractor = [0, 0, 0, 0], damping = 1 }) {
+  setParams({ dt, eps, G = 1, attractor = [0, 0, 0, 0], damping = 1, theta = 0.6 }) {
     const b = new ArrayBuffer(48), u = new Uint32Array(b), f = new Float32Array(b);
     u[0] = this.n; f[1] = dt; f[2] = eps * eps; f[3] = G;
-    f.set(attractor, 4); f[8] = damping;
+    f.set(attractor, 4); f[8] = damping; f[9] = theta;
+    u[10] = Math.max(512, 2 ** Math.ceil(Math.log2(this.n)));
     this.device.queue.writeBuffer(this.params, 0, b);
   }
   bindGroup(pipeline, key, src) {
@@ -85,6 +92,7 @@ export class GpuSim {
           { binding: 1, resource: { buffer: this.pos[src] } },
           { binding: 2, resource: { buffer: this.pos[1 - src] } },
           { binding: 3, resource: { buffer: this.vel } },
+          { binding: 4, resource: { buffer: this.acc } },
         ],
       }));
     }
@@ -92,6 +100,13 @@ export class GpuSim {
   }
   // Encode `steps` dispatches. Each one reads pos[cur] and writes pos[1-cur] (ping-pong).
   encode(encoder, kernel, wg, steps, timed = true) {
+    if (kernel === 'bh') {
+      this.bh ??= new BarnesHutGPU(this, pipeCache.get('bh'));
+      for (let s = 0; s < steps; s++) { this.bh.encode(encoder, this.cur, timed && s === 0); this.cur = 1 - this.cur; }
+      this.lastKernel = 'bh';
+      return;
+    }
+    this.lastKernel = kernel;
     const pipe = getPipeline(this.device, kernel, wg);
     const groups = Math.ceil(this.n / wg);
     const useTs = timed && this.qs && !this.qBusy;
@@ -116,6 +131,11 @@ export class GpuSim {
     }
   }
   afterSubmit(steps) {
+    if (this.lastKernel === 'bh') {
+      this.bh.afterSubmit();
+      if (this.bh.phaseMs) this.gpuMs = this.bh.phaseMs.reduce((a, b) => a + b, 0);
+      return;
+    }
     if (!this.qPending) return;
     this.qPending = false; this.qBusy = true;
     this.qRead.mapAsync(GPUMapMode.READ).then(() => {
@@ -125,6 +145,17 @@ export class GpuSim {
       if (ms > 0 && ms < 1e5) this.gpuMs = ms;
       this.qBusy = false;
     }).catch(() => { this.qBusy = false; });
+  }
+  async readAcc() {
+    const d = this.device, bytes = this.n * 16;
+    const a = d.createBuffer({ size: bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const enc = d.createCommandEncoder();
+    enc.copyBufferToBuffer(this.acc, 0, a, 0, bytes);
+    d.queue.submit([enc.finish()]);
+    await a.mapAsync(GPUMapMode.READ);
+    const out = new Float32Array(a.getMappedRange().slice(0));
+    a.destroy();
+    return out;
   }
   async readback() {
     const d = this.device, bytes = this.n * 16;
@@ -140,7 +171,7 @@ export class GpuSim {
     a.destroy(); b.destroy();
     return { pos, vel };
   }
-  destroy() { this.pos.forEach(b => b.destroy()); this.vel.destroy(); this.params.destroy(); this.qs?.destroy(); }
+  destroy() { this.pos.forEach(b => b.destroy()); this.vel.destroy(); this.acc.destroy(); this.params.destroy(); this.qs?.destroy(); this.bh?.destroy(); }
 }
 
 // ------------------------------------------------------------------------------------------
@@ -171,7 +202,13 @@ export class Renderer {
       layout: 'auto', vertex: { module: fm, entryPoint: 'fsTri' },
       fragment: { module: fm, entryPoint: 'composite', targets: [{ format: this.format }] },
     });
-    this.cam = d.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const tm = d.createShaderModule({ code: TREE_WGSL, label: 'tree' });
+    this.pTree = d.createRenderPipeline({
+      layout: 'auto', vertex: { module: tm, entryPoint: 'vs' },
+      fragment: { module: tm, entryPoint: 'fs', targets: [{ format: HDR, blend: add }] },
+      primitive: { topology: 'line-list' },
+    });
+    this.cam = d.createBuffer({ size: 176, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.post = d.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     this.sampler = d.createSampler({ magFilter: 'linear', minFilter: 'linear' });
     this.acc = 0;
@@ -197,22 +234,33 @@ export class Renderer {
       this.bgSim = sim;
       this.pBG = sim.pos.map(p => this.device.createBindGroup({
         layout: this.pParticles.getBindGroupLayout(0),
-        entries: [{ binding: 0, resource: { buffer: this.cam } }, { binding: 1, resource: { buffer: p } }, { binding: 2, resource: { buffer: sim.vel } }],
+        entries: [{ binding: 0, resource: { buffer: this.cam } }, { binding: 1, resource: { buffer: p } },
+          { binding: 2, resource: { buffer: sim.vel } }, { binding: 3, resource: { buffer: sim.acc } }],
       }));
+      this.tBG = null;
     }
     return this.pBG[sim.cur];
   }
   setCamera(view, proj, o) {
-    const b = new ArrayBuffer(160), f = new Float32Array(b), u = new Uint32Array(b);
+    const b = new ArrayBuffer(176), f = new Float32Array(b), u = new Uint32Array(b);
     f.set(view, 0); f.set(proj, 16);
     f[32] = this.w; f[33] = this.h; f[34] = o.size; u[35] = o.mode; u[36] = o.wg; f[37] = o.bright; f[38] = o.massRef; f[39] = o.vRef;
+    f[40] = o.n; f[41] = o.treeMin ?? 0.5; f[42] = o.treeGain ?? 1;
     this.device.queue.writeBuffer(this.cam, 0, b);
     this.device.queue.writeBuffer(this.post, 0, new Float32Array([o.trail, o.exposure, 1 / this.w, 1 / this.h]));
   }
-  encode(encoder, sim) {
+  encode(encoder, sim, tree = false) {
     const src = this.acc, dst = 1 - this.acc;
     const p = encoder.beginRenderPass({ colorAttachments: [{ view: this.views[dst], loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
     p.setPipeline(this.pFade); p.setBindGroup(0, this.fadeBG[src]); p.draw(3);
+    if (tree && sim.bh) {
+      if (!this.tBG || this.tNodes !== sim.bh.nodes) {
+        this.tNodes = sim.bh.nodes;
+        this.tBG = this.device.createBindGroup({ layout: this.pTree.getBindGroupLayout(0),
+          entries: [{ binding: 0, resource: { buffer: this.cam } }, { binding: 1, resource: { buffer: sim.bh.nodes } }] });
+      }
+      p.setPipeline(this.pTree); p.setBindGroup(0, this.tBG); p.draw(24, sim.n - 1);
+    }
     p.setPipeline(this.pParticles); p.setBindGroup(0, this.particleBG(sim)); p.draw(6, sim.n);
     p.end();
     const c = encoder.beginRenderPass({ colorAttachments: [{ view: this.ctx.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });

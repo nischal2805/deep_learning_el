@@ -3,22 +3,25 @@ import { KERNELS } from './kernels.js';
 import { makeScenario } from './scenarios.js';
 import { CpuPool, integrate } from './cpu.js';
 import { lookAt, perspective, orbitEye, rayToPlane } from './math.js';
+import { BH_META, BH_PHASES } from './bh.js';
 
 const $ = id => document.getElementById(id);
 const BACKENDS = [
   { id: 'tiled', gpu: true },
   { id: 'subgroup', gpu: true },
   { id: 'naive', gpu: true },
+  { id: 'bh', gpu: true, ...BH_META },
   { id: 'cpu-ds', label: 'Direct sum · worker threads', short: 'CPU direct', tag: 'O(N²) threads', blurb: 'Equal slices of bodies per Web Worker thread.',
     desc: 'Bodies are split into equal slices across Web Workers (OS threads). Each thread runs the O(N²) loop for its slice — the CPU analogue of a CUDA grid.' },
   { id: 'cpu-bh', label: 'Barnes–Hut · parallel octree', short: 'CPU Barnes–Hut', tag: 'O(N log N)', blurb: 'Replicated octree per thread, walked in parallel.',
     desc: 'Every thread builds a replicated octree (lock-free), then walks it for its own slice; distant clusters collapse to their centre of mass when width/d < θ.' },
 ];
-for (const b of BACKENDS) if (b.gpu) Object.assign(b, KERNELS[b.id]);
+for (const b of BACKENDS) if (b.gpu && KERNELS[b.id]) Object.assign(b, KERNELS[b.id]);
 
 const S = {
   scenario: 'spiral', n: 16384, backend: 'tiled', wg: 256, threads: Math.min(8, navigator.hardwareConcurrency || 4), theta: 0.6,
   dt: 0.004, eps: 0.08, sub: 1, color: 0, size: 0.06, exposure: 1.2, trail: 0.75, spin: true,
+  tree: false, treeMin: 0.6,
   running: true, stepOnce: false, hole: false, attractor: [0, 0, 0, 0],
   yaw: 0.6, pitch: 0.85, dist: 22,
 };
@@ -92,9 +95,8 @@ function frame(now) {
   const doStep = S.running || S.stepOnce;
   if (doStep && isGpu(S.backend)) {
     steps = S.running ? S.sub : 1;
-    sim.setParams({ dt: S.dt, eps: S.eps, attractor: S.attractor });
+    sim.setParams({ dt: S.dt, eps: S.eps, attractor: S.attractor, theta: S.theta });
     sim.encode(enc, S.backend, S.wg, steps);
-    stats.inter += S.n * S.n * steps;
   } else if (doStep && !cpuBusy && cpuState) {
     cpuStep();
   }
@@ -103,8 +105,9 @@ function frame(now) {
   renderer.setCamera(view, proj, {
     size: S.size * Math.cbrt(16384 / S.n) ** 0.6, mode: S.color, wg: S.wg, bright: 0.55 * Math.sqrt(16384 / Math.max(S.n, 2048)),
     massRef: scen.massRef, vRef: scen.vRef, trail: S.trail, exposure: S.exposure,
+    n: S.n, treeMin: S.treeMin, treeGain: 1,
   });
-  renderer.encode(enc, sim);
+  renderer.encode(enc, sim, S.tree && S.backend === 'bh');
   const t0 = performance.now();
   gpu.device.queue.submit([enc.finish()]);
   if (steps) {
@@ -123,7 +126,9 @@ function frame(now) {
     if (isGpu(S.backend)) {
       stats.stepMs = sim.gpuMs ?? stats.approx ?? 0;
       stats.src = sim.gpuMs != null ? 'timing: GPU hardware timestamps (kernel only)' : 'timing: queue completion (approx., incl. render)';
-      stats.ips = stats.stepMs > 0 ? S.n * S.n / (stats.stepMs / 1000) : 0;
+      const inter = S.backend === 'bh' ? (sim.bh?.interactions || 0) : S.n * S.n;
+      stats.ips = stats.stepMs > 0 ? inter / (stats.stepMs / 1000) : 0;
+      if (S.backend === 'bh' && inter) stats.src += ` · ${(inter / S.n).toFixed(0)} interactions/body (vs ${S.n.toLocaleString()} exact)`;
     }
     stats.frames = 0; stats.last = now;
     paintMetrics();
@@ -219,6 +224,7 @@ function drawArch(t) {
     return;
   }
 
+  if (b === 'bh') return drawBHArch(g, w, h, t, txt, box);
   const wg = S.wg, G = Math.ceil(n / wg), T = G;
   const sgs = 32;
   // VRAM strip with tiles
@@ -274,6 +280,77 @@ function drawArch(t) {
   txt(`VRAM loads/step ${fmt(loads)} · ${ai.toFixed(1)} FLOP/byte`, 8, h - 10, '#6ee7ff');
 }
 
+function drawBHArch(g, w, h, t, txt, box) {
+  const bh = sim.bh, ph = bh?.phaseMs, N = BH_PHASES.length;
+  const tot = ph ? ph.reduce((a, b) => a + b, 0) || 1 : N;
+  txt(`PIPELINE · ${bh ? bh.sortPlan.length + 1 : '–'} sort + ${bh ? bh.height : '–'} tree passes / step`, 8, 10);
+  const active = Math.floor(t * 1.2) % N;
+  let x = 8;
+  BH_PHASES.forEach((nm, k) => {
+    const wd = Math.max(16, (w - 16 - N * 16) * (ph ? ph[k] / tot : 1 / N) + 16);
+    box(x, 18, wd - 2, 20, hueCss(0.5 + k * 0.1, k === active ? 62 : 32));
+    g.save(); g.beginPath(); g.rect(x, 18, wd - 2, 20); g.clip();
+    txt(nm, x + 3, 28, '#0a0d18'); g.restore();
+    x += wd;
+  });
+  if (ph) txt(BH_PHASES.map((nm, k) => `${nm[0].toUpperCase()}${nm.slice(1, 4)} ${ph[k].toFixed(2)}`).join(' · '), 8, 48, '#aab4d8');
+  // Z-order (Morton) curve: the order in which threads are assigned to bodies
+  const cells = 8, sz = Math.min(h - 70, 104), ox = 8, oy = 60, cw = sz / cells;
+  const dec = (i, s) => { let v = 0; for (let b = 0; b < 3; b++) v |= ((i >> (2 * b + s)) & 1) << b; return v; };
+  const head = Math.floor(t * 14) % 64;
+  g.lineWidth = 1.5;
+  for (let i = 1; i <= head; i++) {
+    g.strokeStyle = hueCss(i / 64 * 0.85, 60); g.beginPath();
+    g.moveTo(ox + (dec(i - 1, 0) + .5) * cw, oy + (dec(i - 1, 1) + .5) * cw); g.lineTo(ox + (dec(i, 0) + .5) * cw, oy + (dec(i, 1) + .5) * cw); g.stroke();
+  }
+  g.lineWidth = 1;
+  // workgroups = contiguous runs of the curve = compact regions of space
+  for (let q = 0; q < 4; q++) { g.strokeStyle = hueCss(hash(q), 55); g.strokeRect(ox + (q & 1) * sz / 2 + 1, oy + (q >> 1) * sz / 2 + 1, sz / 2 - 2, sz / 2 - 2); }
+  const tx = ox + sz + 12;
+  txt('thread t ← t-th body on', tx, oy + 6); txt('the Z-order curve', tx, oy + 19);
+  txt('⇒ a workgroup = a compact', tx, oy + 38); txt('  patch of space: threads', tx, oy + 51); txt('  walk ~the same tree path', tx, oy + 64);
+  txt(`θ = ${S.theta.toFixed(2)} · opening: d > l/θ + δ`, tx, oy + 84, '#6ee7ff');
+  if (acc) txt(`force err median ${pct(acc.median)} · p99 ${pct(acc.p99)}`, 8, h - 8, '#ffb86b');
+}
+const pct = x => (x * 100).toFixed(x < 0.001 ? 3 : 2) + '%';
+
+// ------------------------------------------------------------------------------- accuracy
+// Run the exact tiled kernel and the Barnes–Hut kernel on the SAME positions (dt = 0 leaves the state
+// untouched) and compare the per-body acceleration vectors: |a_bh - a_exact| / |a_exact|.
+let acc = null;
+async function exactAcc(s) {
+  await preparePipeline(gpu.device, 'tiled', S.wg);
+  s.setParams({ dt: 0, eps: S.eps });
+  const e = gpu.device.createCommandEncoder(); s.encode(e, 'tiled', S.wg, 1, false); gpu.device.queue.submit([e.finish()]);
+  return s.readAcc();
+}
+async function bhAcc(s, theta) {
+  await preparePipeline(gpu.device, 'bh');
+  s.setParams({ dt: 0, eps: S.eps, theta });
+  const e = gpu.device.createCommandEncoder(); s.encode(e, 'bh', S.wg, 1, false); gpu.device.queue.submit([e.finish()]);
+  return s.readAcc();
+}
+function compareAcc(ex, ap, n) {
+  const err = new Float64Array(n); let sq = 0;
+  for (let i = 0; i < n; i++) {
+    const k = i * 4, dx = ap[k] - ex[k], dy = ap[k + 1] - ex[k + 1], dz = ap[k + 2] - ex[k + 2];
+    const m = Math.hypot(ex[k], ex[k + 1], ex[k + 2]) || 1e-30;
+    err[i] = Math.hypot(dx, dy, dz) / m; sq += err[i] * err[i];
+  }
+  err.sort();
+  return { median: err[n >> 1], p99: err[Math.floor(n * 0.99)], max: err[n - 1], rms: Math.sqrt(sq / n) };
+}
+async function measureAccuracy() {
+  if (benching) return;
+  benching = true; $('acc-btn').disabled = true; $('acc-out').textContent = 'measuring…';
+  try {
+    const ex = await exactAcc(sim), ap = await bhAcc(sim, S.theta);
+    acc = { ...compareAcc(ex, ap, S.n), theta: S.theta };
+    $('acc-out').innerHTML = `θ=${S.theta.toFixed(2)} · median <b>${pct(acc.median)}</b> · p99 <b>${pct(acc.p99)}</b> · max ${pct(acc.max)}`;
+  } catch (e) { $('acc-out').textContent = 'failed: ' + e.message; console.error(e); }
+  benching = false; $('acc-btn').disabled = false;
+}
+
 // ------------------------------------------------------------------------------- UI
 function setRange(id, v) { const el = $(id); el.value = v; el.dispatchEvent(new Event('input')); }
 function bindRange(id, out, fn, show = v => v) {
@@ -318,6 +395,9 @@ function buildUI() {
   bindRange('exposure', 'o-exp', v => S.exposure = v, v => v.toFixed(1));
   bindRange('trail', 'o-trail', v => S.trail = v, v => v ? (v * 100).toFixed(0) + '%' : 'off');
   $('spin').onchange = e => S.spin = e.target.checked;
+  $('tree').onchange = e => S.tree = e.target.checked;
+  bindRange('treemin', 'o-treemin', v => S.treeMin = v, v => v.toFixed(2));
+  $('acc-btn').onclick = measureAccuracy;
 
   $('play').onclick = togglePlay;
   $('step').onclick = () => { S.running = false; S.stepOnce = true; syncPlay(); };
@@ -332,7 +412,7 @@ function buildUI() {
     if (k === ' ') { e.preventDefault(); togglePlay(); }
     else if (k === 's') $('step').click(); else if (k === 'r') reseed();
     else if (k === 'h') $('ui').click(); else if (k === 'p') $('shot').click(); else if (k === 'b') $('hole').click();
-    else if (k >= '1' && k <= '5') { const b = BACKENDS[+k - 1]; if (!b.off) setBackend(b.id); }
+    else if (k >= '1' && k <= '6') { const b = BACKENDS[+k - 1]; if (!b.off) setBackend(b.id); }
   });
   setupPointer();
 }
@@ -341,7 +421,8 @@ function syncPlay() { $('play').textContent = S.running ? '❚❚' : '▶'; }
 function syncCards() {
   document.querySelectorAll('.card').forEach(c => c.classList.toggle('on', c.dataset.id === S.backend));
   document.body.classList.toggle('cpu', !isGpu(S.backend));
-  document.body.classList.toggle('bh', S.backend === 'cpu-bh');
+  document.body.classList.toggle('bh', S.backend === 'cpu-bh' || S.backend === 'bh');
+  document.body.classList.toggle('gbh', S.backend === 'bh');
 }
 function updateChips() {
   const b = BACKENDS.find(b => b.id === S.backend);
@@ -398,11 +479,12 @@ const BENCH = [
   { id: 'tiled', name: 'GPU tiled', color: '#6ee7ff' },
   { id: 'subgroup', name: 'GPU subgroup', color: '#b388ff' },
   { id: 'naive', name: 'GPU naive', color: '#7aa2ff' },
+  { id: 'bh', name: 'GPU Barnes–Hut', color: '#f7768e' },
   { id: 'cpu-ds-1', name: 'CPU 1 thread', color: '#ff7a7a' },
   { id: 'cpu-ds', name: 'CPU all threads', color: '#ffb86b' },
   { id: 'cpu-bh', name: 'CPU Barnes–Hut', color: '#c3e88d' },
 ];
-const SIZES = [1024, 2048, 4096, 8192, 16384, 32768, 65536];
+const SIZES = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
 let benchRes = null;
 function openBench() {
   $('modal').classList.remove('hidden');
@@ -413,6 +495,8 @@ function openBench() {
       cfg.insertAdjacentHTML('beforeend', `<label class="check"><input type="checkbox" data-b="${b.id}" ${off ? 'disabled' : 'checked'}><span style="color:${b.color}">■</span> ${b.name}</label>`);
     }
     $('bench-run').onclick = runBench;
+    $('sweep-run').onclick = runSweep;
+    $('bench-csv').onclick = exportCSV;
   }
   drawBench();
 }
@@ -458,7 +542,7 @@ function drawBench() {
   const L = 52, R = 16, T = 14, B = 30;
   const all = benchRes ? Object.values(benchRes).flat() : [];
   const lo = Math.log10(Math.max(1e-3, Math.min(...all.map(r => r.ms), 0.1))), hi = Math.log10(Math.max(...all.map(r => r.ms), 10));
-  const X = n => L + (Math.log2(n) - 10) / 6 * (w - L - R), Y = ms => T + (1 - (Math.log10(ms) - lo) / (hi - lo || 1)) * (h - T - B);
+  const X = n => L + (Math.log2(n) - 10) / 8 * (w - L - R), Y = ms => T + (1 - (Math.log10(ms) - lo) / (hi - lo || 1)) * (h - T - B);
   g.font = '10px ui-monospace, monospace'; g.fillStyle = '#8a94b8'; g.strokeStyle = 'rgba(120,160,255,.12)';
   for (const n of SIZES) { g.beginPath(); g.moveTo(X(n), T); g.lineTo(X(n), h - B); g.stroke(); g.textAlign = 'center'; g.fillText(n >= 1024 ? n / 1024 + 'K' : n, X(n), h - 12); }
   for (let e = Math.ceil(lo); e <= hi; e++) { g.beginPath(); g.moveTo(L, Y(10 ** e)); g.lineTo(w - R, Y(10 ** e)); g.stroke(); g.textAlign = 'right'; g.fillText(10 ** e >= 1 ? 10 ** e + ' ms' : (10 ** e) + ' ms', L - 6, Y(10 ** e)); }
@@ -483,4 +567,64 @@ function drawBench() {
       `<td>${cpu1 && isFinite(gpuBest) ? (cpu1 / gpuBest).toFixed(0) + '×' : '–'}</td></tr>`;
   }
   $('bench-table').innerHTML = html + '</table>';
+}
+
+// ------------------------------------------------------------------------------- θ sweep (accuracy vs cost)
+let sweepRes = null;
+async function runSweep() {
+  const n = Math.min(S.n, 65536);
+  benching = true; $('sweep-run').disabled = true;
+  sweepRes = { n, scenario: S.scenario, pts: [] };
+  try {
+    const sc = makeScenario(S.scenario, n, 7);
+    const s = new GpuSim(gpu, n); s.upload(sc.pos, sc.vel);
+    const time = async (kernel, theta) => {
+      s.setParams({ dt: 0, eps: S.eps, theta });
+      const go = async k => { const e = gpu.device.createCommandEncoder(); s.encode(e, kernel, S.wg, k, false); const t0 = performance.now(); gpu.device.queue.submit([e.finish()]); await gpu.device.queue.onSubmittedWorkDone(); return (performance.now() - t0) / k; };
+      const p = await go(1); return go(Math.max(2, Math.min(20, Math.round(250 / Math.max(p, 0.1)))));
+    };
+    const ex = await exactAcc(s);
+    sweepRes.exactMs = await time('tiled', 0);
+    for (let th = 0.2; th <= 1.201; th += 0.1) {
+      $('sweep-run').textContent = `θ = ${th.toFixed(1)} …`;
+      const ap = await bhAcc(s, th);
+      sweepRes.pts.push({ theta: th, ms: await time('bh', th), ...compareAcc(ex, ap, n) });
+      drawSweep();
+    }
+    s.destroy();
+  } catch (e) { toast('Sweep error: ' + e.message); console.error(e); }
+  benching = false; $('sweep-run').disabled = false; $('sweep-run').textContent = 'Run θ sweep (accuracy vs speed)';
+  drawSweep();
+}
+function drawSweep() {
+  const [g, w, h] = canvas2d('sweep-chart');
+  g.clearRect(0, 0, w, h);
+  if (!sweepRes?.pts.length) return;
+  const L = 52, Rr = 16, T = 18, B = 30, P = sweepRes.pts;
+  const xs = [...P.map(p => p.ms), sweepRes.exactMs], maxX = Math.max(...xs) * 1.08;
+  const ys = P.flatMap(p => [p.median, p.p99]).filter(v => v > 0);
+  const lo = Math.floor(Math.log10(Math.min(...ys))), hi = Math.ceil(Math.log10(Math.max(...ys)));
+  const X = ms => L + ms / maxX * (w - L - Rr), Y = e => T + (1 - (Math.log10(Math.max(e, 1e-9)) - lo) / (hi - lo || 1)) * (h - T - B);
+  g.font = '10px ui-monospace, monospace'; g.strokeStyle = 'rgba(120,160,255,.12)'; g.fillStyle = '#8a94b8';
+  for (let e = lo; e <= hi; e++) { g.beginPath(); g.moveTo(L, Y(10 ** e)); g.lineTo(w - Rr, Y(10 ** e)); g.stroke(); g.textAlign = 'right'; g.fillText(pct(10 ** e), L - 6, Y(10 ** e)); }
+  g.textAlign = 'left'; g.fillText(`force error vs step time · N=${sweepRes.n.toLocaleString()} ${sweepRes.scenario} · ms →`, L + 4, T - 6);
+  g.strokeStyle = '#6ee7ff'; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(X(sweepRes.exactMs), T); g.lineTo(X(sweepRes.exactMs), h - B); g.stroke(); g.setLineDash([]);
+  g.fillStyle = '#6ee7ff'; g.fillText(`exact (tiled) ${sweepRes.exactMs.toFixed(2)} ms`, Math.min(X(sweepRes.exactMs) + 4, w - 140), h - B - 6);
+  for (const [key, col] of [['p99', 'rgba(255,184,107,.55)'], ['median', '#f7768e']]) {
+    g.strokeStyle = g.fillStyle = col; g.lineWidth = 2; g.beginPath();
+    P.forEach((p, k) => k ? g.lineTo(X(p.ms), Y(p[key])) : g.moveTo(X(p.ms), Y(p[key]))); g.stroke();
+    P.forEach(p => { g.beginPath(); g.arc(X(p.ms), Y(p[key]), 3, 0, 7); g.fill(); if (key === 'median') g.fillText('θ' + p.theta.toFixed(1), X(p.ms) + 5, Y(p[key]) - 6); });
+  }
+  g.fillStyle = '#f7768e'; g.fillText('● median', w - 150, T + 6); g.fillStyle = '#ffb86b'; g.fillText('● 99th pct', w - 80, T + 6);
+  for (let k = 0; k <= 4; k++) { g.fillStyle = '#8a94b8'; g.textAlign = 'center'; g.fillText((maxX * k / 4).toFixed(1), X(maxX * k / 4), h - 12); }
+}
+function exportCSV() {
+  const rows = ['experiment,backend,scenario,n,theta,ms,err_median,err_p99,err_max,err_rms'];
+  if (benchRes) for (const [id, rs] of Object.entries(benchRes)) for (const r of rs) rows.push(`scaling,${id},spiral,${r.n},${id.includes('bh') ? 0.6 : ''},${r.ms.toFixed(4)},,,,`);
+  if (sweepRes) {
+    rows.push(`theta_sweep,tiled-exact,${sweepRes.scenario},${sweepRes.n},,${sweepRes.exactMs.toFixed(4)},0,0,0,0`);
+    for (const p of sweepRes.pts) rows.push(`theta_sweep,bh,${sweepRes.scenario},${sweepRes.n},${p.theta.toFixed(2)},${p.ms.toFixed(4)},${p.median},${p.p99},${p.max},${p.rms}`);
+  }
+  rows.push(`# adapter: ${gpu.name}; workgroup ${S.wg}; eps ${S.eps}; ${new Date().toISOString()}`);
+  download(new Blob([rows.join('\n')], { type: 'text/csv' }), 'nbody-gpu-lab-results.csv');
 }

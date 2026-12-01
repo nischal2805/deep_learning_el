@@ -71,7 +71,8 @@ input[type=range]::-moz-range-thumb { width: 14px; height: 14px; border-radius: 
   border-radius: 6px; background: rgba(179,136,255,.18); color: var(--accent2); }
 .card.cpu .tag { background: rgba(255,184,107,.15); color: var(--hot); }
 .card[disabled] { opacity: .35; pointer-events: none; }
-body:not(.cpu) .cpu-only, body:not(.bh) .bh-only { display: none; }
+body:not(.cpu) .cpu-only, body:not(.bh) .bh-only, body:not(.gbh) .gbh-only { display: none !important; }
+.acc { margin-bottom: 12px; } .acc b { color: #f7768e; font-weight: 500; }
 
 /* telemetry */
 .metrics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -112,7 +113,7 @@ pre#k-src { font-family: var(--mono); font-size: 10.5px; line-height: 1.5; backg
 .muted { color: var(--muted); font-size: 12px; }
 .bench-cfg { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 8px 0; }
 .bench-cfg label { margin: 0; gap: 6px; align-items: center; }
-#bench-chart { width: 100%; margin-top: 12px; background: rgba(0,0,0,.3); border-radius: 12px; border: 1px solid var(--line); }
+#bench-chart, #sweep-chart { width: 100%; margin-top: 12px; background: rgba(0,0,0,.3); border-radius: 12px; border: 1px solid var(--line); }
 #bench-table table { width: 100%; border-collapse: collapse; margin-top: 12px; font-family: var(--mono); font-size: 11.5px; }
 #bench-table th, #bench-table td { padding: 5px 8px; border-bottom: 1px solid var(--line); text-align: right; }
 #bench-table th:first-child, #bench-table td:first-child { text-align: left; }
