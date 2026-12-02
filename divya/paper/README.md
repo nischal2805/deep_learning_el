@@ -42,3 +42,11 @@ On Overleaf, upload the whole `paper/` folder and set the main document to one o
 3. Run `node experiments/run_experiments.js e1` (replace `e1` with any experiment from e1 to e6).
 
 Set `HEADED=1` to use your real GPU.
+
+## Word (.docx) version of the conference paper
+To regenerate the Word version from the LaTeX source, from `divya/paper/`:
+1. Compile the conference paper once with pdflatex, so that `conference/paper_conf.aux` exists.
+2. Run `python tools/prep.py conference/paper_conf.tex conference/paper_conf.aux conv.tex`.
+3. Run `python tools/build.py conv.tex refs.bib tools/ieee.csl conference/paper_conf.docx`.
+
+Step 3 needs pandoc and python-docx. The figures must exist as PNG files in a `fig/` folder next to `conv.tex`. Create them from `figures/*.pdf` with `pdftoppm -png -r 300 -singlefile`.
