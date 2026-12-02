@@ -66,6 +66,33 @@ const HEADED = !!process.env.HEADED;
      }
      out.adapter = gpu.name;
    }
+   if (which === 'e5') {   // ablation: offset-corrected vs classic acceptance criterion, N = 16384
+     out.e5 = [];
+     for (const scn of ['spiral','collision','plummer']) {
+       const n = 16384, sc = Sc.makeScenario(scn, n, 11), s = new G.GpuSim(gpu, n); s.upload(sc.pos, sc.vel);
+       s.setParams({dt:0, eps:0.08}); await step(s,'tiled'); const ex = await s.readAcc();
+       for (const mac of [0, 1]) for (const th of [0.3,0.4,0.5,0.6,0.7,0.8,0.9,1.0]) {
+         s.setParams({dt:0, eps:0.08, theta:th, mac}); await step(s,'bh',1,true); await new Promise(r=>setTimeout(r,150));
+         const ap = await s.readAcc(); out.e5.push({scn, n, mac, theta:th, ...cmp(ex,ap,n), ipb: s.bh.interactions/n});
+         console.log('PROG e5', scn, mac, th);
+       }
+       s.destroy();
+     }
+   }
+   if (which === 'e6') {   // ablation: Morton-ordered vs randomly ordered traversal threads
+     out.e6 = [];
+     for (const scn of ['spiral','plummer']) for (const n of [8192,16384,32768,65536]) {
+       const sc = Sc.makeScenario(scn, n, 5), s = new G.GpuSim(gpu, n); s.upload(sc.pos, sc.vel); s.setParams({dt:0, eps:0.08, theta:0.6});
+       const row = {scn, n};
+       for (const rnd of [false, true]) {
+         s.bh = null; await step(s,'bh',1,false); s.bh.randomOrder = rnd;
+         const t = [];
+         for (let k=0;k<3;k++){ await step(s,'bh',1,true); await new Promise(r=>setTimeout(r,250)); t.push(s.bh.phaseMs[5]); }
+         row[rnd ? 'random' : 'morton'] = Math.min(...t);
+       }
+       out.e6.push(row); console.log('PROG e6', JSON.stringify(row)); s.destroy();
+     }
+   }
    return out;
  }, which);
  fs.writeFileSync(path.join(__dirname, '..', 'data', `res_${which}.json`), JSON.stringify(r, null, 1)); console.log('saved', which);

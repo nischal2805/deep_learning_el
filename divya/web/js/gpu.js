@@ -75,11 +75,11 @@ export class GpuSim {
     this.device.queue.writeBuffer(this.pos[this.cur], 0, pos);
     if (vel) this.device.queue.writeBuffer(this.vel, 0, vel);
   }
-  setParams({ dt, eps, G = 1, attractor = [0, 0, 0, 0], damping = 1, theta = 0.6 }) {
+  setParams({ dt, eps, G = 1, attractor = [0, 0, 0, 0], damping = 1, theta = 0.6, mac = 0 }) {
     const b = new ArrayBuffer(48), u = new Uint32Array(b), f = new Float32Array(b);
     u[0] = this.n; f[1] = dt; f[2] = eps * eps; f[3] = G;
     f.set(attractor, 4); f[8] = damping; f[9] = theta;
-    u[10] = Math.max(512, 2 ** Math.ceil(Math.log2(this.n)));
+    u[10] = Math.max(512, 2 ** Math.ceil(Math.log2(this.n))); u[11] = mac;
     this.device.queue.writeBuffer(this.params, 0, b);
   }
   bindGroup(pipeline, key, src) {

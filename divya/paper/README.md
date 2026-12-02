@@ -1,32 +1,44 @@
-# Paper: Lock-Free GPU Barnes–Hut in WebGPU
+# Papers: Lock-Free GPU Barnes–Hut in WebGPU
 
-`paper.tex` is an IEEE conference paper (IEEEtran class). `paper.pdf` is the compiled version.
+There are two manuscripts built from the same experiments.
+
+| Folder | Venue format | Main file | Length |
+|---|---|---|---|
+| `conference/` | IEEE conference (`IEEEtran`, conference mode) | `paper_conf.tex` → `paper_conf.pdf` | 5 pages |
+| `access/` | IEEE Access, official 2026 template (`ieeeaccess.cls`) | `paper_access.tex` → `paper_access.pdf` | 10 pages |
+
+Both use only single-column figures. The shared files are `figures/` and `refs.bib`.
 
 ## Build
-- **Overleaf:** upload `paper.tex`, `refs.bib` and the `figures/` folder, then compile with pdfLaTeX.
-- **Local:** run these in order: `pdflatex paper` → `bibtex paper` → `pdflatex paper` → `pdflatex paper`.
+To build, run inside `conference/` or `access/`: `pdflatex` → `bibtex` → `pdflatex` → `pdflatex`.
+
+On Overleaf, upload the whole `paper/` folder and set the main document to one of the two `.tex` files.
+
+## Before submission (checklist)
+- [ ] **Biographies.** The IEEE Access paper requires one for every author. Complete the bracketed placeholders at the end of `paper_access.tex`. Optionally add 1 in × 1.25 in photos using `IEEEbiography` (see the official template).
+- [ ] **Corresponding author.** Confirm it in `paper_access.tex`; it is currently Manas M N.
+- [ ] **Real-GPU timing.** Re-run the timing experiments (e4, e6) on a real GPU, regenerate the figures and update the timing numbers. All timings in the papers come from a software device; the papers state this.
+- [ ] **AI disclosure.** Keep it in the Acknowledgment, as IEEE requires, and adjust the wording if needed.
+- [ ] **Submitting both papers.** IEEE Access accepts extensions of conference papers only if similarity is below 35% and the conference paper is cited. Cite it once it is accepted, and run a similarity check.
+- [ ] **ORCID.** IEEE Access needs a public ORCID for the submitting author.
+- [ ] **Keywords.** IEEE Access allows 3–10 at submission.
+- [ ] **Author list.** Fix it before submitting.
 
 ## Data and figures
-Every number and plot in the paper comes from `data/res_e*.json`:
+`data/res_e1..e6.json` hold the measured results. Run `python make_figures.py` to regenerate every figure. `figures/fig_pipeline.tex` is the source of the pipeline diagram.
 
-| File | Experiment |
+| Experiment | What it measures |
 |---|---|
-| `res_e1.json` | Accuracy against θ |
-| `res_e2.json` | Interactions per body and tree height against N |
-| `res_e3.json` | Energy conservation |
-| `res_e4.json` | Timing |
+| e1 | Accuracy against θ |
+| e2 | Work and tree height against N |
+| e3 | Energy |
+| e4 | Timing and phase breakdown |
+| e5 | Acceptance-criterion ablation |
+| e6 | Traversal-order ablation |
 
-To rebuild the figures: `python make_figures.py` (needs matplotlib).
+## Re-running the experiments
+1. Serve `divya/web` on port 8766 with `python -m http.server 8766`.
+2. Install Playwright with `npm i playwright`.
+3. Run `node experiments/run_experiments.js e1` (replace `e1` with any experiment from e1 to e6).
 
-## Re-running the experiments on a real GPU (recommended before submission)
-1. Serve the app on port 8766. From `divya/web`, run `python -m http.server 8766`.
-2. Run `npm i playwright` once, then:
-   ```
-   set HEADED=1
-   node experiments/run_experiments.js e4
-   ```
-   `e4` is the timing experiment. `e1`–`e3` (accuracy, scaling, energy) are hardware-independent but can be re-run the same way.
-3. Run `python make_figures.py`, then rebuild the PDF.
-4. Update these to match your GPU:
-   - the "Platform" text in Sections VII and IX;
-   - the speed-up numbers in the abstract and Section VIII-D.
+Set `HEADED=1` to use your real GPU.

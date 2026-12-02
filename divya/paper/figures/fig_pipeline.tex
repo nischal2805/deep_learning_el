@@ -1,0 +1,16 @@
+\documentclass[border=1pt]{standalone}
+\usepackage{tikz}
+\usepackage{mathptmx}
+\usetikzlibrary{positioning,arrows.meta}
+\begin{document}
+\begin{tikzpicture}[ph/.style={draw, rounded corners=2pt, minimum height=6.4mm, text width=78mm,
+  align=left, font=\scriptsize, fill=#1, inner sep=2.2pt}, ar/.style={-{Stealth[length=1.5mm]}}, node distance=1.7mm]
+\node[ph=blue!7] (a) {\textbf{1 Bounds}: shared-memory min/max reduction; one integer atomic per workgroup};
+\node[ph=blue!7, below=of a] (b) {\textbf{2 Morton}: quantise to $2^{10}$ per axis; interleave into 30-bit keys};
+\node[ph=orange!12, below=of b] (c) {\textbf{3 Sort}: bitonic network; short-distance stages fused in shared memory};
+\node[ph=green!10, below=of c] (d) {\textbf{4 Build}: Karras radix tree; every internal node computed independently};
+\node[ph=green!10, below=of d] (e) {\textbf{5 Aggregate}: $H$ level-synchronous passes; mass, centre of mass, bounds};
+\node[ph=red!8, below=of e] (f) {\textbf{6 Traverse}: one thread per body in Z-order; stack walk with the acceptance test};
+\foreach \x/\y in {a/b,b/c,c/d,d/e,e/f} \draw[ar] (\x) -- (\y);
+\end{tikzpicture}
+\end{document}

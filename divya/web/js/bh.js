@@ -233,7 +233,7 @@ fn force(@builtin(global_invocation_id) g : vec3u, @builtin(local_invocation_ind
       if (nd >= leaf0) { acc += interact(p.xyz, N.com, P.eps2); cnt += 1u; continue; }
       let ext = N.hi.xyz - N.lo.xyz;
       let size = max(ext.x, max(ext.y, ext.z));
-      let off = length(N.com.xyz - 0.5 * (N.lo.xyz + N.hi.xyz));       // Barnes (1994) δ
+      let off = select(length(N.com.xyz - 0.5 * (N.lo.xyz + N.hi.xyz)), 0.0, P.mac == 1u);   // offset δ (0 in classic-MAC ablation)
       let d = N.com.xyz - p.xyz;
       let r = size * invTh + off;
       let inside = all(p.xyz >= N.lo.xyz) && all(p.xyz <= N.hi.xyz);   // never approximate own cell
@@ -278,7 +278,7 @@ export class BarnesHutGPU {
     this.nPad = Math.max(512, 2 ** Math.ceil(Math.log2(n)));
     const nodes = 2 * n - 1;
     const buf = (size, usage = S.STORAGE | S.COPY_SRC, label) => d.createBuffer({ size, usage, label });
-    this.keys = buf(this.nPad * 4); this.vals = buf(this.nPad * 4);
+    this.keys = buf(this.nPad * 4); this.vals = buf(this.nPad * 4, S.STORAGE | S.COPY_SRC | S.COPY_DST);
     this.nodes = buf(nodes * 48, S.STORAGE | S.COPY_SRC, 'nodes'); this.ready = buf(nodes * 4);
     this.bbox = buf(32); this.stats = buf(16);
     this.statsRead = d.createBuffer({ size: 16, usage: S.MAP_READ | S.COPY_DST });
@@ -348,6 +348,16 @@ export class BarnesHutGPU {
     pass(run => { run('sortLocal', this.nPad / 512); for (const [e, slot] of this.sortPlan) run(e, e === 'sortGlobal' ? this.nPad / 512 : this.nPad / 512, slot); });
     pass(run => { run('build', G(n - 1)); run('leaves', G(n)); });
     pass(run => { for (const slot of this.aggSlots) run('aggregate', G(n - 1), slot); });
+    // Ablation hook: replace the Morton order of traversal threads by a random permutation.
+    if (this.randomOrder) {
+      if (!this.perm) {
+        const p = new Uint32Array(n).map((_, i) => i);
+        for (let i = n - 1; i > 0; i--) { const j = (Math.random() * (i + 1)) | 0; [p[i], p[j]] = [p[j], p[i]]; }
+        this.perm = this.device.createBuffer({ size: n * 4, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+        this.device.queue.writeBuffer(this.perm, 0, p);
+      }
+      encoder.copyBufferToBuffer(this.perm, 0, this.vals, 0, n * 4);
+    }
     pass(run => run('force', G(n)));
     if (useTs) {
       encoder.resolveQuerySet(this.qs, 0, BH_PHASES.length * 2, this.qResolve, 0);
@@ -374,7 +384,7 @@ export class BarnesHutGPU {
     }
   }
   destroy() {
-    [this.keys, this.vals, this.nodes, this.ready, this.bbox, this.stats, this.statsRead, this.passes, this.qResolve, this.qRead].forEach(b => b?.destroy());
+    [this.keys, this.vals, this.nodes, this.ready, this.bbox, this.stats, this.statsRead, this.passes, this.qResolve, this.qRead, this.perm].forEach(b => b?.destroy());
     this.qs?.destroy();
   }
 }

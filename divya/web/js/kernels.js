@@ -15,7 +15,7 @@ struct Params {
   damping  : f32,
   theta    : f32,     // Barnes–Hut opening angle
   nPad     : u32,     // n rounded up to a power of two (sort size)
-  _p2      : f32,
+  mac      : u32,     // 0 = offset-corrected acceptance (default), 1 = classic l/d < theta (ablation)
 };
 @group(0) @binding(0) var<uniform>             P      : Params;
 @group(0) @binding(1) var<storage, read>       posIn  : array<vec4f>;
