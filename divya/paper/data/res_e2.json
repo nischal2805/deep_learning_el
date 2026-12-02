@@ -1,0 +1,132 @@
+{
+ "e2": [
+  {
+   "scn": "spiral",
+   "n": 1024,
+   "ipb": 150.0390625,
+   "height": 23,
+   "bound": 44,
+   "sortDispatches": 3
+  },
+  {
+   "scn": "spiral",
+   "n": 2048,
+   "ipb": 226.20068359375,
+   "height": 24,
+   "bound": 45,
+   "sortDispatches": 6
+  },
+  {
+   "scn": "spiral",
+   "n": 4096,
+   "ipb": 267.93896484375,
+   "height": 26,
+   "bound": 46,
+   "sortDispatches": 10
+  },
+  {
+   "scn": "spiral",
+   "n": 8192,
+   "ipb": 366.289306640625,
+   "height": 28,
+   "bound": 47,
+   "sortDispatches": 15
+  },
+  {
+   "scn": "spiral",
+   "n": 16384,
+   "ipb": 466.51568603515625,
+   "height": 29,
+   "bound": 48,
+   "sortDispatches": 21
+  },
+  {
+   "scn": "spiral",
+   "n": 32768,
+   "ipb": 596.5797119140625,
+   "height": 30,
+   "bound": 49,
+   "sortDispatches": 28
+  },
+  {
+   "scn": "spiral",
+   "n": 65536,
+   "ipb": 657.0231170654297,
+   "height": 33,
+   "bound": 50,
+   "sortDispatches": 36
+  },
+  {
+   "scn": "spiral",
+   "n": 131072,
+   "ipb": 837.0803756713867,
+   "height": 34,
+   "bound": 51,
+   "sortDispatches": 45
+  },
+  {
+   "scn": "plummer",
+   "n": 1024,
+   "ipb": 215.8408203125,
+   "height": 23,
+   "bound": 44,
+   "sortDispatches": 3
+  },
+  {
+   "scn": "plummer",
+   "n": 2048,
+   "ipb": 278.38330078125,
+   "height": 24,
+   "bound": 45,
+   "sortDispatches": 6
+  },
+  {
+   "scn": "plummer",
+   "n": 4096,
+   "ipb": 378.38037109375,
+   "height": 25,
+   "bound": 46,
+   "sortDispatches": 10
+  },
+  {
+   "scn": "plummer",
+   "n": 8192,
+   "ipb": 458.8125,
+   "height": 28,
+   "bound": 47,
+   "sortDispatches": 15
+  },
+  {
+   "scn": "plummer",
+   "n": 16384,
+   "ipb": 624.572021484375,
+   "height": 29,
+   "bound": 48,
+   "sortDispatches": 21
+  },
+  {
+   "scn": "plummer",
+   "n": 32768,
+   "ipb": 726.7282104492188,
+   "height": 30,
+   "bound": 49,
+   "sortDispatches": 28
+  },
+  {
+   "scn": "plummer",
+   "n": 65536,
+   "ipb": 826.488525390625,
+   "height": 32,
+   "bound": 50,
+   "sortDispatches": 36
+  },
+  {
+   "scn": "plummer",
+   "n": 131072,
+   "ipb": 918.1678771972656,
+   "height": 32,
+   "bound": 51,
+   "sortDispatches": 45
+  }
+ ]
+}

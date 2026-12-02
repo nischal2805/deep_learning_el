@@ -1,0 +1,451 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{Lock-Free GPU Barnes--Hut in WebGPU: A Portable, Instrumented Framework for Gravitational N-Body Simulation}
+
+\author{
+\IEEEauthorblockN{D Divyashree}
+\IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
+\textit{RV College of Engineering}\\
+Bengaluru, India \\
+email@rvce.edu.in}
+\and
+\IEEEauthorblockN{Greeshma S}
+\IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
+\textit{RV College of Engineering}\\
+Bengaluru, India \\
+email@rvce.edu.in}
+\and
+\IEEEauthorblockN{Dr. Manas M N}
+\IEEEauthorblockA{\textit{Dept. of Computer Science and Engineering} \\
+\textit{RV College of Engineering}\\
+Bengaluru, India \\
+email@rvce.edu.in}
+}
+
+\maketitle
+
+\begin{abstract}
+Gravitational N-body simulation is a canonical workload for parallel computing, yet mature GPU tree codes depend on
+vendor-specific CUDA features such as dynamic parallelism and spin locks, and are rarely instrumented to report both
+accuracy and performance. We present \emph{N-Body GPU Lab}, a portable framework that executes entirely on the GPU through
+the WebGPU API and the WGSL shading language, and therefore runs on any modern graphics hardware. The framework provides
+three direct-summation kernels that exploit different levels of the GPU memory hierarchy---global memory, workgroup
+shared memory and subgroup registers---and a fully-GPU Barnes--Hut tree code composed of six lock-free phases: a
+parallel bounding-box reduction, 30-bit Morton encoding, a hybrid bitonic sort, Karras' parallel radix-tree
+construction, a level-synchronous bottom-up aggregation that is race-free under the WGSL memory model, and a
+Morton-ordered stack traversal with an offset-corrected acceptance criterion. Built-in instrumentation reports
+per-phase GPU time through timestamp queries and per-body force error against exact summation. For a 16{,}384-body
+disk galaxy at opening angle $\theta=0.6$, the tree code attains a median relative force error of 0.48\% while
+evaluating 32$\times$ fewer interactions per body; total energy is conserved to $2\times10^{-5}$ over 400 steps; and on
+a reference WebGPU device the tree code overtakes tiled direct summation near $N=4{,}096$ and is 4.2$\times$ faster at
+$N=65{,}536$. We also identify and correct a read-after-write race and a divergent barrier in the open-source CUDA
+implementation that served as our baseline.
+\end{abstract}
+
+\begin{IEEEkeywords}
+N-body simulation, Barnes--Hut, GPU computing, WebGPU, parallel tree construction, Morton codes, lock-free algorithms
+\end{IEEEkeywords}
+
+% =====================================================================================
+\section{Introduction}
+The gravitational N-body problem---computing the mutual attraction of $N$ point masses and integrating their
+motion---underpins simulations of planetary systems, star clusters and galaxy formation \cite{dehnen2011}. Direct
+summation costs $O(N^2)$ interactions per step, so practical codes combine two strategies: massive data parallelism on
+graphics processors \cite{nyland2007} and hierarchical approximation, most commonly the Barnes--Hut (BH) tree method
+\cite{barnes1986}, which lowers the cost to $O(N\log N)$.
+
+High-performance GPU tree codes \cite{burtscher2011,bedorf2012} are written in CUDA and rely on capabilities that are
+not portable: dynamic parallelism (kernels that launch kernels), spin locks that assume forward-progress guarantees
+between thread blocks, and thread fences for inter-block communication. WebGPU \cite{webgpu}, the cross-vendor GPU API
+now shipping in major browsers, exposes compute shaders written in WGSL \cite{wgsl} but provides none of these
+features, and its memory model gives no ordering guarantees for non-atomic data across workgroups. Porting a tree code
+to WebGPU therefore requires redesigning its construction, not translating it.
+
+A further gap is measurement. Speed alone is a misleading figure of merit for an approximate method: BH can be made
+arbitrarily fast by loosening its opening angle $\theta$. Meaningful evaluation requires reporting force error and
+cost together, ideally from the same system and the same particle snapshot.
+
+This paper makes the following contributions:
+\begin{itemize}
+\item A portable GPU N-body framework in WebGPU/WGSL with six interchangeable compute back-ends: three direct-sum
+kernels (naive, tiled shared memory, subgroup shuffle), a fully-GPU Barnes--Hut, and multithreaded CPU direct-sum and
+BH references.
+\item A lock-free, recursion-free BH pipeline built from Morton ordering and Karras' radix tree \cite{karras2012}, with
+a \emph{level-synchronous} aggregation scheme that is free of data races under the WGSL memory model.
+\item Integrated instrumentation: per-phase hardware timestamps, a force-accuracy probe against exact summation, a
+$\theta$ accuracy--cost sweep, and live visualisation of the tree and the thread-to-data mapping.
+\item An evaluation of accuracy, work scaling, tree height, energy conservation and phase cost on three
+astrophysical scenarios, and the identification of two concurrency defects in the baseline CUDA code \cite{wu2023}.
+\end{itemize}
+
+% =====================================================================================
+\section{Related Work}
+\textbf{Direct summation on GPUs.} Nyland \emph{et al.} \cite{nyland2007} introduced the tiled CUDA kernel in which
+each thread block stages a tile of bodies in shared memory, raising arithmetic intensity by the tile width. Our tiled
+kernel follows this design; our subgroup kernel replaces shared memory with register shuffles.
+
+\textbf{Tree codes.} Barnes and Hut \cite{barnes1986} proposed the hierarchical monopole approximation; later work
+studied vectorised traversal \cite{barnes1990} and rigorous error bounds for multipole acceptance criteria
+\cite{salmon1994}. Warren and Salmon \cite{warren1993} used Morton keys for a parallel hashed oct-tree. Production
+codes such as GADGET-2 \cite{springel2005} use the same ideas on distributed memory.
+
+\textbf{GPU tree construction.} Burtscher and Pingali \cite{burtscher2011} built a complete BH octree on the GPU using
+lock-based insertion. Bonsai \cite{bedorf2012} constructs a sparse octree from sorted Morton keys. Lauterbach
+\emph{et al.} \cite{lauterbach2009} proposed linear BVHs from Morton-sorted primitives, and Karras \cite{karras2012}
+showed that every internal node of the binary radix tree can be built independently, exposing $O(N)$ parallelism. We
+adopt Karras' construction and contribute an aggregation scheme that needs neither locks nor inter-workgroup fences.
+
+\textbf{Baseline.} Our starting point is an open-source C++/CUDA project \cite{wu2023} providing 2-D direct-sum and BH
+solvers. Its GPU BH builds a quadtree top-down with dynamic parallelism and renders offline video.
+
+% =====================================================================================
+\section{Background}
+\subsection{Softened Gravity and Time Integration}
+With $G=1$, body $i$ at position $\mathbf{r}_i$ experiences the acceleration
+\begin{equation}
+\mathbf{a}_i=\sum_{j=1}^{N} m_j\,\frac{\mathbf{r}_j-\mathbf{r}_i}{\left(\lVert\mathbf{r}_j-\mathbf{r}_i\rVert^2+\varepsilon^2\right)^{3/2}},
+\label{eq:force}
+\end{equation}
+where the Plummer softening length $\varepsilon$ removes the singularity of close encounters; it also makes the
+$j=i$ term vanish, so no branch is needed to exclude self-interaction. Each interaction costs about 20 floating-point
+operations under the convention of \cite{nyland2007}. States are advanced with semi-implicit (symplectic) Euler,
+$\mathbf{v}\leftarrow\mathbf{v}+\mathbf{a}\,\Delta t$, $\mathbf{r}\leftarrow\mathbf{r}+\mathbf{v}\,\Delta t$, which
+preserves phase-space structure and keeps energy errors bounded \cite{hairer2006}; the baseline uses the same scheme.
+
+\subsection{Barnes--Hut Approximation}
+BH groups bodies into a spatial hierarchy and replaces a sufficiently distant cell by a point mass at its centre of
+mass (COM). We use the offset-corrected multipole acceptance criterion: a cell of side $l$ whose COM lies at distance
+$d$ from the body is accepted if
+\begin{equation}
+d>\frac{l}{\theta}+\delta,\qquad \delta=\lVert\mathbf{c}_{\mathrm{COM}}-\mathbf{c}_{\mathrm{geom}}\rVert,
+\label{eq:mac}
+\end{equation}
+which guards against the large errors of the classical $l/d<\theta$ test when the COM lies near a cell boundary
+\cite{salmon1994}. A cell that contains the body itself is always opened.
+
+% =====================================================================================
+\section{Framework Design}
+\subsection{Architecture and Data Layout}
+Bodies are stored as structure-of-arrays \texttt{vec4} buffers: position and mass $(x,y,z,m)$, velocity and
+acceleration magnitude, and acceleration plus the index of the thread that processed the body. Positions are
+\emph{double-buffered}: step $k$ reads buffer $k\bmod2$ and writes buffer $(k+1)\bmod2$, so no thread can observe a
+position updated in the same step. All back-ends share this layout, and the renderer reads the buffers directly, so GPU
+back-ends never copy state to the host. Rendering uses instanced additive splats in a 16-bit floating-point target with
+temporal accumulation and tone mapping.
+
+\subsection{Direct-Summation Kernels}
+All kernels assign one invocation to each body $i$ and accumulate \eqref{eq:force} using the hardware
+\texttt{inverseSqrt}. They differ in where operands $\mathbf{r}_j$ come from.
+
+\emph{Naive.} Each invocation streams all $N$ bodies from global memory: 16\,B per 20 FLOP, an arithmetic intensity of
+1.25\,FLOP/B.
+
+\emph{Tiled.} A workgroup of $W$ invocations cooperatively loads $W$ bodies into \texttt{var<workgroup>} memory,
+synchronises with \texttt{workgroupBarrier()}, and every invocation consumes the whole tile. Global traffic falls by a
+factor of $W$ (320\,FLOP/B for $W=256$). The workgroup size is a WGSL pipeline-overridable constant, so 64, 128 and 256
+are compiled from one source.
+
+\emph{Subgroup shuffle.} Each lane of a subgroup (warp) loads one body into a register, and the subgroup iterates over
+its lanes with \texttt{subgroupShuffle}, the analogue of CUDA's \texttt{\_\_shfl\_sync}. No shared memory and no
+barriers are required.
+
+\subsection{Defects in the Baseline Implementation}
+Inspection of the baseline CUDA direct-sum kernel \cite{wu2023} revealed two concurrency defects. (i) The kernel
+updates \texttt{bodies[i].position} in place while other thread blocks may still be reading it for their own force
+sums, a read-after-write race that makes results depend on scheduling. Double-buffering removes it. (ii)
+\texttt{\_\_syncthreads()} is executed inside \texttt{if (i < n)}, a barrier in divergent control flow, which is
+undefined behaviour when $N$ is not a multiple of the block size. In our kernels every barrier is reached in uniform
+control flow: out-of-range invocations pad their tile slot with a zero-mass body and continue.
+
+% =====================================================================================
+\section{Lock-Free GPU Barnes--Hut}
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  ph/.style={draw, rounded corners=2pt, minimum height=11mm, text width=24mm, align=center, font=\footnotesize, fill=#1},
+  ar/.style={-{Stealth[length=2mm]}, thick}, node distance=4mm]
+\node[ph=blue!8]   (a) {\textbf{1. Bounds}\\ workgroup tree reduction + 6 atomics};
+\node[ph=blue!8,  right=of a] (b) {\textbf{2. Morton}\\ 30-bit Z-order key per body};
+\node[ph=orange!12, right=of b] (c) {\textbf{3. Sort}\\ bitonic; $j\le256$ stages in shared memory};
+\node[ph=green!10, right=of c] (d) {\textbf{4. Build}\\ Karras radix tree, nodes in parallel};
+\node[ph=green!10, right=of d] (e) {\textbf{5. Aggregate}\\ level-synchronous COM \& AABB};
+\node[ph=red!10,   right=of e] (f) {\textbf{6. Traverse}\\ Morton-ordered threads, stack walk};
+\foreach \x/\y in {a/b,b/c,c/d,d/e,e/f} \draw[ar] (\x) -- (\y);
+\node[below=1.5mm of c, font=\scriptsize, text=black!70] {$1+L(L+3)/2$ dispatches, $L=\log_2 N_p-9$};
+\node[below=1.5mm of e, font=\scriptsize, text=black!70] {$H=34+\lceil\log_2 N\rceil$ dispatches};
+\end{tikzpicture}
+\caption{The six-phase Barnes--Hut pipeline. Every phase is a WebGPU compute pass timed independently with hardware
+timestamp queries; no phase uses locks, recursion or inter-workgroup fences.}
+\label{fig:pipeline}
+\end{figure*}
+
+Fig.~\ref{fig:pipeline} summarises the pipeline. The tree is rebuilt from scratch at every step.
+
+\subsection{Bounds and Morton Encoding}
+Each workgroup reduces its bodies' coordinates to a minimum and maximum in shared memory; invocation~0 then issues
+\texttt{atomicMin}/\texttt{atomicMax} on the global box. WGSL atomics operate only on 32-bit integers, so floats are
+mapped to an order-preserving unsigned encoding (set the sign bit of non-negative values; complement negative ones).
+Each body's normalised position is quantised to 10 bits per axis and the bits are interleaved into a 30-bit Morton key
+\cite{morton1966}, so bodies that are close in space receive close keys.
+
+\subsection{Hybrid Bitonic Sort}
+Key--index pairs, padded to $N_p=\max(512,2^{\lceil\log_2N\rceil})$ with sentinel keys, are sorted with Batcher's
+bitonic network \cite{batcher1968}. A first dispatch sorts every 512-element block entirely in workgroup memory. For
+each later stage $k$, compare-exchange steps with distance $j\ge512$ run in global memory, and the remaining nine
+steps ($j\le256$) are fused into a single shared-memory dispatch. A full network needs $\log_2N_p(\log_2N_p+1)/2$
+global passes (171 at $N_p=2^{18}$); the hybrid needs $1+L(L+3)/2$ dispatches with $L=\log_2N_p-9$ (55 at
+$2^{18}$), of which only $L(L+1)/2=45$ touch global memory.
+
+\subsection{Parallel Radix-Tree Construction}
+We build the binary radix tree of Karras \cite{karras2012}. Internal nodes are numbered $0..N{-}2$ (root 0) and leaves
+$N{-}1..2N{-}2$, leaf $k$ holding the $k$-th sorted body. Let $\delta(i,j)$ be the length of the longest common
+prefix of keys $i$ and $j$, with $\delta=-1$ outside $[0,N)$. Duplicate keys are disambiguated by appending the index,
+$\delta(i,j)=32+\mathrm{clz}(i\oplus j)$ when keys are equal, which guarantees a valid tree for any input. Invocation
+$i$ determines its range direction from the sign of $\delta(i,i{+}1)-\delta(i,i{-}1)$, finds the far end with an
+exponential and then a binary search, and locates the split by a further binary search, all using
+\texttt{countLeadingZeros}. Nodes are independent, so the phase has $N{-}1$-way parallelism and needs no
+synchronisation. Because every child's common prefix is strictly longer than its parent's and prefixes are at most
+$32+\lceil\log_2N\rceil$ bits long, the tree height is bounded by $H=34+\lceil\log_2N\rceil$ (counting leaves).
+
+\subsection{Race-Free Level-Synchronous Aggregation}
+Each internal node needs the total mass, COM and axis-aligned bounding box (AABB) of its subtree. The usual GPU
+approach lets the second thread to arrive at a node compute it, using atomic counters and a thread fence
+\cite{karras2012}. WGSL atomics are relaxed and the language has no device-scope fence, so a thread that wins the
+counter is not guaranteed to see its sibling's non-atomic writes. We instead aggregate in $H$ passes
+(Algorithm~\ref{alg:agg}). Every node carries an atomic \texttt{ready} stamp: 0 for leaves, $\infty$ for unfinished
+internal nodes. In pass $p$, a node is reduced only if both children were stamped in an \emph{earlier} pass. Every
+non-atomic node read therefore targets data written by a previous dispatch, and WebGPU orders the memory effects of
+consecutive dispatches, so the scheme has no data races. Most invocations exit after two atomic loads, so the cost
+of $H$ dispatches remains small (Section~\ref{sec:results}).
+
+\begin{algorithm}[t]
+\caption{Level-synchronous aggregation, pass $p$, internal node $i$}
+\label{alg:agg}
+\begin{algorithmic}[1]
+\If{$\mathrm{ready}[i]\neq\infty$} \Return \EndIf \Comment{already reduced}
+\State $(L,R)\gets$ children of $i$
+\If{$\mathrm{ready}[L]\ge p$ \textbf{or} $\mathrm{ready}[R]\ge p$} \Return \EndIf
+\State $m\gets m_L+m_R$;\; $\mathbf{c}\gets(m_L\mathbf{c}_L+m_R\mathbf{c}_R)/m$
+\State $\mathrm{AABB}_i\gets\mathrm{AABB}_L\cup\mathrm{AABB}_R$
+\State $\mathrm{atomicStore}(\mathrm{ready}[i],\,p)$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Morton-Ordered Traversal}
+Invocation $t$ processes the body that is $t$-th in Morton order. A workgroup therefore covers a compact region of
+space, and its invocations open nearly the same cells, which improves cache reuse and reduces divergence---the
+locality argument of \cite{burtscher2011}, obtained here as a by-product of the sort. Each invocation walks the tree
+with a 64-entry private stack, which exceeds the height bound for $N\le2^{30}$, accepting cells by \eqref{eq:mac} and
+summing leaves exactly with \eqref{eq:force}. Interaction counts are reduced per workgroup in shared memory and added
+to a global counter with one atomic per workgroup, giving an exact interactions-per-body figure for every step.
+
+\subsection{Cost Summary}
+Table~\ref{tab:cost} lists work and dispatch counts per phase. Memory use is about 180\,B per body, dominated by the
+$2N{-}1$ tree nodes (48\,B each), or roughly 46\,MB for $N=2^{18}$.
+
+\begin{table}[t]
+\caption{Per-step cost of the GPU Barnes--Hut pipeline}
+\label{tab:cost}
+\centering
+\footnotesize
+\begin{tabular}{@{}lll@{}}
+\toprule
+Phase & Work & Dispatches \\ \midrule
+Bounds & $O(N)$ & 2 \\
+Morton & $O(N_p)$ & 1 \\
+Sort & $O(N_p\log^2N_p)$ & $1+L(L+3)/2$ \\
+Build (+ leaf init) & $O(N\log N)$ & 2 \\
+Aggregate & $O(NH)$, mostly early exits & $H$ \\
+Traverse & $O(N\log N)$ & 1 \\ \bottomrule
+\end{tabular}
+\end{table}
+
+% =====================================================================================
+\section{Instrumentation and Visualisation}
+The framework is an interactive application (Fig.~\ref{fig:ui}). Each compute pass records begin and end timestamps
+when the \texttt{timestamp-query} feature is available, giving kernel-only times per BH phase. The \emph{accuracy
+probe} runs the exact tiled kernel and the BH kernel on the same snapshot with $\Delta t=0$, so the state is
+unchanged, reads back both acceleration fields and reports the distribution of
+\begin{equation}
+e_i=\frac{\lVert\mathbf{a}_i^{\mathrm{BH}}-\mathbf{a}_i^{\mathrm{exact}}\rVert}{\lVert\mathbf{a}_i^{\mathrm{exact}}\rVert}.
+\label{eq:err}
+\end{equation}
+A $\theta$ sweep combines both measurements into an accuracy--cost curve, and a scaling benchmark times every back-end
+over $N=2^{10}$--$2^{18}$; all results export to CSV together with the adapter name. For teaching and debugging, bodies
+can be coloured by the workgroup or subgroup that processed them, or by Morton rank, and the BH cells can be drawn
+directly from the GPU node buffer. An animated panel depicts the active kernel's data movement, and a kernel inspector
+shows the WGSL source being executed.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_ui.png}
+\caption{The framework running the GPU Barnes--Hut back-end on an 8{,}192-body disk, coloured by Morton rank, with the
+live radix-tree cells overlaid. Right: telemetry, per-phase timeline, Z-order mapping and accuracy probe.}
+\label{fig:ui}
+\end{figure}
+
+% =====================================================================================
+\section{Experimental Setup}
+\textbf{Scenarios.} \emph{Spiral disk}: a central mass $M_0=1$ with an exponential disk of total mass 0.5 on
+near-circular orbits with two logarithmic arms. \emph{Galaxy collision}: two such disks of unequal mass on a
+crossing trajectory, one inclined by 1\,rad. \emph{Plummer sphere}: a self-gravitating cluster of unit mass and scale
+radius $a=3$ in virial equilibrium \cite{plummer1911}, sampled following \cite{aarseth1974}. The Plummer sphere is the
+hardest case for BH because mass is centrally concentrated.
+
+\textbf{Parameters.} $G=1$, $\varepsilon=0.08$, single precision throughout, workgroup size 256, and $\theta=0.6$
+unless stated. Errors use \eqref{eq:err} over all bodies; we report the median and 99th percentile.
+
+\textbf{Platform.} Experiments ran in Chromium's WebGPU implementation (Dawn) on SwiftShader, a
+standards-conformant software Vulkan device, hosted on a 4-core Intel Xeon processor at 2.3\,GHz. Accuracy,
+interaction counts, tree height and energy conservation do not depend on the device beyond floating-point rounding.
+Absolute timings do, so we use them only to compare algorithms on a common device and to study how cost scales and is
+distributed across phases.
+
+% =====================================================================================
+\section{Results}
+\label{sec:results}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig_accuracy.pdf}
+\caption{Force accuracy of the GPU Barnes--Hut against exact summation, $N=16{,}384$. (a) Median (solid) and 99th
+percentile (dashed) relative error versus $\theta$. (b) Median error versus interactions evaluated per body; exact
+summation costs $N$ (dotted).}
+\label{fig:acc}
+\end{figure*}
+
+\subsection{Accuracy versus Opening Angle}
+Fig.~\ref{fig:acc} and Table~\ref{tab:acc} show the error of the tree code at $N=16{,}384$. Error grows smoothly and
+monotonically with $\theta$ in all scenarios, and in separate tests at $N\approx4{,}000$ with $\theta=0.05$ the median fell to 0.001--0.002\%,
+confirming convergence to exact summation. At $\theta=0.6$ the median error is 0.25--0.48\% with 27--63$\times$ fewer
+interactions per body than exact summation. The Plummer sphere has the heaviest tail (99th percentile 2.8\% at
+$\theta=0.6$), consistent with the known weakness of monopole-only expansions for concentrated mass distributions.
+The maximum error is dominated by a handful of bodies whose net force nearly cancels, inflating the denominator of
+\eqref{eq:err}; we therefore report robust percentiles. Fig.~\ref{fig:acc}(b) presents the same data as an
+accuracy--work trade-off: for a fixed error budget the collision scenario, whose mass sits in two well-separated
+clumps, is the cheapest.
+
+\begin{table}[t]
+\caption{Relative force error and work, $N=16{,}384$}
+\label{tab:acc}
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Scenario & $\theta$ & Median (\%) & P99 (\%) & Inter./body & Saving \\ \midrule
+\multirow{3}{*}{Spiral disk} & 0.3 & 0.123 & 0.31 & 1494 & 11$\times$ \\
+ & 0.6 & 0.480 & 1.20 & 520 & 32$\times$ \\
+ & 1.0 & 1.074 & 2.83 & 235 & 70$\times$ \\ \midrule
+\multirow{3}{*}{Collision} & 0.3 & 0.061 & 0.23 & 680 & 24$\times$ \\
+ & 0.6 & 0.249 & 0.99 & 260 & 63$\times$ \\
+ & 1.0 & 0.662 & 2.33 & 126 & 130$\times$ \\ \midrule
+\multirow{3}{*}{Plummer} & 0.3 & 0.092 & 0.61 & 2010 & 8$\times$ \\
+ & 0.6 & 0.457 & 2.82 & 601 & 27$\times$ \\
+ & 1.0 & 1.477 & 8.51 & 240 & 68$\times$ \\ \bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Work and Tree Height Scaling}
+Fig.~\ref{fig:scaling} varies $N$ from $2^{10}$ to $2^{17}$ at $\theta=0.6$. Interactions per body grow from 150 to
+837 (spiral) and from 216 to 918 (Plummer) while $N$ grows 128-fold, the logarithmic growth expected of BH; total work
+is therefore $O(N\log N)$. The measured height of the radix tree rises from 23 to 34 levels, about 1.6 levels per
+doubling of $N$, and stays 33--48\% below the analytical bound $H$. The bound is used only to size the aggregation
+loop; a device-side early-exit could remove the idle passes.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_scaling.pdf}
+\caption{Left: interactions evaluated per body versus $N$ ($\theta=0.6$). Right: measured radix-tree height, the
+analytical bound $H=34+\lceil\log_2N\rceil$, and $\log_2N$ for reference.}
+\label{fig:scaling}
+\end{figure}
+
+\subsection{Energy Conservation}
+Fig.~\ref{fig:energy} tracks the relative change of total energy, including the softened potential computed in double
+precision on the host, for a 4{,}096-body Plummer sphere over 400 steps ($\Delta t=0.005$). Exact summation keeps
+$|\Delta E/E_0|$ below $5\times10^{-6}$ and the tree code below $2.1\times10^{-5}$. The force approximation therefore
+does not compromise the long-term stability of the symplectic integrator at this accuracy level.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_energy.pdf}
+\caption{Relative energy error over 400 steps of a 4{,}096-body Plummer sphere.}
+\label{fig:energy}
+\end{figure}
+
+\subsection{Execution Time and Phase Breakdown}
+Fig.~\ref{fig:time}(a) compares kernel times on the reference device. Direct summation follows the expected quadratic
+law: tiled time grows 4.0$\times$ from $N=2^{15}$ to $2^{16}$. The tree code grows 2.4$\times$ over the same doubling.
+The curves cross near $N=4{,}096$; beyond it the tree code wins by 1.5$\times$ at $2^{13}$, 1.8$\times$ at $2^{14}$,
+2.6$\times$ at $2^{15}$ and 4.2$\times$ at $2^{16}$ (1.65\,s versus 6.99\,s per step). The advantage widens with $N$, as
+the $O(N\log N)$ versus $O(N^2)$ analysis predicts. On this software device the naive kernel outperforms the tiled
+one at small $N$, because workgroup memory is emulated in ordinary CPU memory and barriers cost extra; the benefit of
+tiling is a property of on-chip shared memory that only GPU hardware provides.
+
+Fig.~\ref{fig:time}(b) breaks the tree code down by phase. Traversal dominates and its share rises from 45\% to 73\% as
+$N$ grows, followed by sorting (18--26\%). Bounds (5--20\%) and aggregation (4--13\%) matter only at small $N$, where
+fixed dispatch overheads weigh more. Tree construction and Morton encoding together take at most 3\% of the step at all
+sizes, which confirms that Karras' fully parallel build is not a bottleneck and that optimisation effort belongs in
+traversal and sorting.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.98\textwidth]{figures/fig_timing.pdf}
+\caption{(a) Kernel time per step versus $N$ on the reference WebGPU device (hardware timestamps, spiral disk,
+$\theta=0.6$). (b) Share of Barnes--Hut step time per phase.}
+\label{fig:time}
+\end{figure*}
+
+% =====================================================================================
+\section{Discussion and Limitations}
+\textbf{Platform.} Timings were obtained on a software WebGPU device; they establish the relative scaling of the
+algorithms and the distribution of cost across phases, but not the absolute throughput of GPU hardware, where tiling,
+subgroup operations and memory coherence of Morton-ordered traversal are expected to matter more. The framework's
+built-in benchmark reproduces every experiment on any WebGPU-capable GPU, and evaluation on discrete and integrated
+GPUs from several vendors is our immediate next step.
+
+\textbf{Approximation.} Only monopole moments are used. Quadrupole terms would shorten the error tail of concentrated
+systems such as the Plummer sphere at modest additional cost.
+
+\textbf{Pipeline.} The tree is rebuilt every step, although body order changes little between steps; refitting the
+tree or reusing the previous sort order would cut the sort share. The bitonic sort's $O(N\log^2N)$ work could be
+replaced by a radix sort \cite{merrill2011}, which WebGPU can express but which needs care to stay free of
+inter-workgroup dependencies. Single precision and 30-bit keys limit dynamic range, though correctness is preserved
+because duplicate keys are disambiguated and cell bounds are computed from actual positions.
+
+% =====================================================================================
+\section{Conclusion}
+We presented a portable, instrumented N-body framework that runs entirely on the GPU through WebGPU, together with a
+lock-free Barnes--Hut pipeline that replaces dynamic parallelism and spin locks with Morton ordering, Karras' parallel
+radix tree and a level-synchronous aggregation that is race-free under the WGSL memory model. The tree code reaches
+sub-percent median force errors with one to two orders of magnitude less work than exact summation, conserves energy
+to $\sim\!10^{-5}$, and overtakes tiled direct summation as $N$ grows, with tree construction costing at most 3\% of a
+step. Integrated accuracy and timing instrumentation makes these trade-offs measurable in one place. Future work covers
+hardware GPU evaluation, quadrupole moments, tree refitting and radix sorting.
+
+\section*{Acknowledgment}
+The authors thank the Department of Computer Science and Engineering, RV College of Engineering, Bengaluru, for its
+support, and H.-H.~Wu for releasing the baseline implementation \cite{wu2023} under an open-source licence.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
